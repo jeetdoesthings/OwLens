@@ -124,9 +124,11 @@ enum LogCurve {
         case .linear:
             return simd_clamp(rgb, SIMD3(0,0,0), SIMD3(1,1,1))
         case .sLog3Approx:
-            return SIMD3(sLog3Approx(rgb.x), sLog3Approx(rgb.y), sLog3Approx(rgb.z))
+            return simd_clamp(SIMD3(sLog3Approx(rgb.x), sLog3Approx(rgb.y), sLog3Approx(rgb.z)),
+                              SIMD3(repeating: 0), SIMD3(repeating: 1))
         case .appleLog2:
-            return SIMD3(appleLog2Encode(rgb.x), appleLog2Encode(rgb.y), appleLog2Encode(rgb.z))
+            return simd_clamp(SIMD3(appleLog2Encode(rgb.x), appleLog2Encode(rgb.y), appleLog2Encode(rgb.z)),
+                              SIMD3(repeating: 0), SIMD3(repeating: 1))
         }
     }
 

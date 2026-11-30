@@ -111,6 +111,10 @@ struct CropParams {
     var startX: Float
     var startY: Float
     var flip180: Int32
+    var preserveClipping: Int32 = 0
+    var rawBinScale: Int32 = 1
+    var blackLevel: Float = 0
+    var whiteLevel: Float = 1
 }
 
 enum ProcessingQuality {
@@ -188,13 +192,15 @@ final class MetalPipeline: @unchecked Sendable {
     private let rollingWindowSize = 30
     private var totalFramesProcessed: Int64 = 0
     private var lastRollingLogTime: CFTimeInterval = 0
-    public private(set) var latestFrameTimeMs: Double = 0.0
-    public private(set) var averageFrameTimeMs: Double = 0.0
+    private var latestFrameTime: Double = 0.0
+    private var averageFrameTime: Double = 0.0
+    var latestFrameTimeMs: Double { timingLock.withLock { latestFrameTime } }
+    var averageFrameTimeMs: Double { timingLock.withLock { averageFrameTime } }
 
     private func recordFrameTime(_ ms: Double, isRecording: Bool, width: Int, height: Int) {
         let (avg, minMs, maxMs, shouldLog): (Double, Double, Double, Bool) = timingLock.withLock {
             totalFramesProcessed += 1
-            latestFrameTimeMs = ms
+            latestFrameTime = ms
             if rollingCount < rollingWindowSize {
                 rollingFrameTimes[rollingIndex] = ms
                 rollingSum += ms
@@ -208,7 +214,7 @@ final class MetalPipeline: @unchecked Sendable {
             }
 
             let avg = rollingSum / Double(rollingCount)
-            averageFrameTimeMs = avg
+            averageFrameTime = avg
 
             let now = CACurrentMediaTime()
             let log = (now - lastRollingLogTime >= 1.0 || (totalFramesProcessed <= 30 && totalFramesProcessed % 10 == 0))
@@ -285,7 +291,7 @@ final class MetalPipeline: @unchecked Sendable {
               let convertYpCbCr422Func = library.makeFunction(name: "convertRgbTo422YpCbCr10"),
               let defectPixelFunc = library.makeFunction(name: "correctDefectPixelsBayer"),
               let logEncodeFunc = library.makeFunction(name: "cropAndEncodeLog"),
-              let cropAndResampleFunc = library.makeFunction(name: "cropAndResampleCatmullRom") else {
+              let cropAndResampleFunc = library.makeFunction(name: "sampleScopePixels") else {
             return nil
         }
         guard let scopeQueue = device.makeCommandQueue() else { return nil }
@@ -427,7 +433,7 @@ final class MetalPipeline: @unchecked Sendable {
         let i = slot % poolSlotCount
         if let tex = pooledCorrectedBayerTex[i], pooledCorrectedBayerW[i] == width, pooledCorrectedBayerH[i] == height { return tex }
         let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .r16Float, width: width, height: height, mipmapped: false)
+            pixelFormat: .r16Unorm, width: width, height: height, mipmapped: false)
         desc.usage = [.shaderRead, .shaderWrite]
         desc.storageMode = .private
         let tex = device.makeTexture(descriptor: desc)
@@ -516,7 +522,7 @@ final class MetalPipeline: @unchecked Sendable {
     }
 
     /// Pre-allocates the CVPixelBufferPool and Metal texture pools ahead of recording so Frame 0 doesn't stall allocating on the fly.
-    func prewarm(width: Int, height: Int, curveType: LogCurveType) {
+    func prewarm(width: Int, height: Int, curveType: LogCurveType, preferBinnedRAW: Bool = false) {
         let format: OSType
         if use422Encoding {
             format = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
@@ -531,7 +537,9 @@ final class MetalPipeline: @unchecked Sendable {
         let halfW = (rawW / 2) & ~1
         let halfH = (rawH / 2) & ~1
         let thermal = thermalState == .serious || thermalState == .critical
-        let bin = thermal && halfW >= width && halfH >= height
+        let bin = (thermal || preferBinnedRAW) &&
+            Self.canBinRAW(rawWidth: rawW, rawHeight: rawH, outputWidth: width,
+                           outputHeight: height, zoom: zoomFactor)
         for s in 0..<poolSlotCount {
             if rawW > 0 && rawH > 0 {
                 if bin { _ = getOrCreateBinTexture(width: halfW, height: halfH, slot: s) }
@@ -548,10 +556,17 @@ final class MetalPipeline: @unchecked Sendable {
 
     /// Attaches standard NCLC color primaries, matrix, and transfer function metadata to pixel buffers.
     static func attachColorMetadata(to pixelBuffer: CVPixelBuffer, curveType: LogCurveType) {
+        // The output pool is shared by both log curves. Never leave a previous
+        // profile attached when the same pixel buffer is used again.
+        if #available(iOS 17.2, *) {
+            CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferLogTransferFunctionKey)
+        } else {
+            CVBufferRemoveAttachment(pixelBuffer, "LogTransferFunction" as CFString)
+        }
         switch curveType {
         case .linear:
             CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-            CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_Linear, .shouldPropagate)
             CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
         case .appleLog2:
             // Apple Log 2 is Apple Wide Gamut, not BT.2020. Apple supplies no
@@ -563,12 +578,9 @@ final class MetalPipeline: @unchecked Sendable {
             CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey)
             if #available(iOS 26.0, *) {
                 CVBufferSetAttachment(pixelBuffer, kCVImageBufferLogTransferFunctionKey, kCVImageBufferLogTransferFunction_AppleLog2, .shouldPropagate)
-            } else {
-                // Never mis-tag Apple Log 2 as ordinary Apple Log on an older OS.
-                // The clip remains a correctly encoded custom stream but must be
-                // interpreted manually by the grading application.
-                CVBufferRemoveAttachment(pixelBuffer, "LogTransferFunction" as CFString)
             }
+            // Never mis-tag Apple Log 2 as ordinary Apple Log on an older OS.
+            // The clip remains a custom stream interpreted manually when grading.
         case .sLog3Approx:
             CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
             CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
@@ -782,7 +794,8 @@ final class MetalPipeline: @unchecked Sendable {
                  encodeAsBGRA: Bool = false,
                  slot: Int = 0,
                  flip180: Bool = false,
-                 preferBinnedPreview: Bool = false,
+                 preferBinnedRAW: Bool = false,
+                 preserveClipping: Bool = false,
                  completion: @escaping (LogFrameTexture?, CVPixelBuffer?) -> Void) {
         let t0 = CACurrentMediaTime()
         let fullW = CVPixelBufferGetWidth(pixelBuffer)
@@ -792,26 +805,25 @@ final class MetalPipeline: @unchecked Sendable {
         lastRawWidth = fullW
         lastRawHeight = fullH
 
-        guard let fullBayer = makeRawTexture(from: pixelBuffer, slot: slot) else {
+        guard let raw = makeRawTexture(from: pixelBuffer, slot: slot) else {
             print("[MetalPipeline] Failed to create input texture")
             completion(nil, nil); return
         }
+        let fullBayer = raw.texture
 
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { completion(nil, nil); return }
 
-        // Sensor Sampling & Demosaic Pipeline:
-        // Full 12MP optical demosaicing + Catmull-Rom downscaling delivers pristine 2x super-sampled
-        // oversampling with maximum MTF, natural micro-contrast, zero Bayer moiré, and razor-sharp edges.
-        // The Ultra Wide viewfinder can demosaic at native preview resolution.
-        // Recording still uses full RAW unless the existing thermal fallback applies.
+        // Bin compatible Bayer phases before demosaic when the result can
+        // cover the output without upscaling. Preserve full RAW for zoom.
         var bayerIn: MTLTexture
         let bayerW: Int
         let bayerH: Int
         let halfW = (fullW / 2) & ~1
         let halfH = (fullH / 2) & ~1
         let isThermalCritical = (thermalState == .critical || thermalState == .serious)
-        let previewFits = !encodeAsBGRA && preferBinnedPreview && zoomFactor <= 1.001
-        let shouldBinRaw = (isThermalCritical || previewFits) && halfW >= encodeWidth && halfH >= encodeHeight
+        let shouldBinRaw = (isThermalCritical || preferBinnedRAW) &&
+            Self.canBinRAW(rawWidth: fullW, rawHeight: fullH, outputWidth: encodeWidth,
+                           outputHeight: encodeHeight, zoom: zoomFactor)
         if shouldBinRaw {
             guard let halfTex = getOrCreateBinTexture(width: halfW, height: halfH, slot: slot),
                   let enc = commandBuffer.makeComputeCommandEncoder() else { completion(nil, nil); return }
@@ -889,9 +901,14 @@ final class MetalPipeline: @unchecked Sendable {
         }
         var crop = cropParameters(sourceWidth: bayerW, sourceHeight: bayerH,
                                   width: encodeWidth, height: encodeHeight, flip180: flip180)
+        crop.preserveClipping = preserveClipping ? 1 : 0
+        crop.rawBinScale = shouldBinRaw ? 2 : 1
+        crop.blackLevel = blackLevel
+        crop.whiteLevel = whiteLevel
         logEncoder.setComputePipelineState(logEncodePipeline)
         logEncoder.setTexture(fusedOut, index: 0)
         logEncoder.setTexture(logFrame.texture, index: 1)
+        logEncoder.setTexture(fullBayer, index: 2)
         logEncoder.setBytes(&crop, length: MemoryLayout<CropParams>.stride, index: 0)
         var cType = Int32(logFrame.curve.rawValue)
         logEncoder.setBytes(&cType, length: MemoryLayout<Int32>.stride, index: 1)
@@ -914,9 +931,13 @@ final class MetalPipeline: @unchecked Sendable {
 
         let outputPBBox = SendableBox(value: outputPB)
         let retainedTexturesBox = SendableBox(value: retainedCVTextures)
+        let rawLifetime = SendableBox(value: (pixelBuffer, raw.wrapper))
         let completionBox = SendableBox(value: completion)
         commandBuffer.addCompletedHandler { [weak self] cb in
-            _ = retainedTexturesBox.value
+            defer {
+                withExtendedLifetime(rawLifetime) {}
+                withExtendedLifetime(retainedTexturesBox) {}
+            }
             let dtMs = (CACurrentMediaTime() - t0) * 1000.0
             self?.recordFrameTime(dtMs, isRecording: encodeAsBGRA, width: encodeWidth, height: encodeHeight)
             if let error = cb.error {
@@ -933,6 +954,18 @@ final class MetalPipeline: @unchecked Sendable {
 
     // MARK: - Preview-Only (lightweight capture path)
 
+    /// The half-resolution Bayer texture must cover both requested output axes.
+    /// This is equivalent to checking the largest centered aspect-ratio crop:
+    /// if either axis is too small, that crop would require upsampling.
+    static func canBinRAW(rawWidth: Int, rawHeight: Int, outputWidth: Int,
+                          outputHeight: Int, zoom: Float) -> Bool {
+        guard rawWidth >= 4, rawHeight >= 4, outputWidth > 0, outputHeight > 0,
+              zoom <= 1.001 else { return false }
+        let halfWidth = (rawWidth / 2) & ~1
+        let halfHeight = (rawHeight / 2) & ~1
+        return halfWidth >= outputWidth && halfHeight >= outputHeight
+    }
+
     /// Fast preview path: delegates to process with encodeAsBGRA: false.
     /// Runs single-pass fused debayer + crop/scale + log OETF with zero CVPixelBuffer allocation.
     func processPreviewOnly(_ pixelBuffer: CVPixelBuffer,
@@ -940,9 +973,11 @@ final class MetalPipeline: @unchecked Sendable {
                             encodeHeight: Int = 1512,
                             slot: Int = 0,
                             preferBinnedPreview: Bool = false,
+                            preserveClipping: Bool = false,
                             completion: @escaping (LogFrameTexture?) -> Void) {
         process(pixelBuffer, encodeWidth: encodeWidth, encodeHeight: encodeHeight,
-                encodeAsBGRA: false, slot: slot, preferBinnedPreview: preferBinnedPreview) { texture, _ in
+                encodeAsBGRA: false, slot: slot, preferBinnedRAW: preferBinnedPreview,
+                preserveClipping: preserveClipping) { texture, _ in
             completion(texture)
         }
     }
@@ -981,8 +1016,10 @@ final class MetalPipeline: @unchecked Sendable {
             return true
         }
         guard canSample else { completion(nil); return }
-        let width = max(16, sampleWidth)
-        let height = max(16, sampleHeight)
+        // Take four stratified point samples per original scope cell. Keeping
+        // source values rather than averaging them avoids inventing midtones.
+        let width = max(16, sampleWidth) * 2
+        let height = max(16, sampleHeight) * 2
         guard let output = getOrCreateScopeTexture(width: width, height: height),
               let cb = scopeCommandQueue.makeCommandBuffer(),
               let enc = cb.makeComputeCommandEncoder() else {
@@ -992,16 +1029,9 @@ final class MetalPipeline: @unchecked Sendable {
         }
 
         let texture = frame.texture
-        let scaleX = Float(texture.width) / Float(width)
-        let scaleY = Float(texture.height) / Float(height)
-        let startX = 0.5 * scaleX
-        let startY = 0.5 * scaleY
-
         enc.setComputePipelineState(cropAndResamplePipeline)
         enc.setTexture(texture, index: 0)
         enc.setTexture(output, index: 1)
-        var params = CropParams(scaleX: scaleX, scaleY: scaleY, startX: startX, startY: startY, flip180: 0)
-        enc.setBytes(&params, length: MemoryLayout<CropParams>.stride, index: 0)
         dispatch(enc, width: width, height: height, threadsPerGroup: cropAndResampleThreads)
         enc.endEncoding()
         let outputBox = SendableBox(value: output)
@@ -1028,7 +1058,8 @@ final class MetalPipeline: @unchecked Sendable {
                         fromHalfRGBAPointer: base,
                         count: totalElements,
                         width: width,
-                        height: height
+                        height: height,
+                        curve: frame.curve
                     )
                     completionBox.value(scope)
                 } else {
@@ -1041,7 +1072,7 @@ final class MetalPipeline: @unchecked Sendable {
 
     // MARK: - Texture helpers
 
-    private func makeRawTexture(from pixelBuffer: CVPixelBuffer, slot: Int = 0) -> MTLTexture? {
+    private func makeRawTexture(from pixelBuffer: CVPixelBuffer, slot: Int = 0) -> (texture: MTLTexture, wrapper: CVMetalTexture?)? {
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
 
@@ -1057,7 +1088,7 @@ final class MetalPipeline: @unchecked Sendable {
             desc.usage = [.shaderRead]
             desc.storageMode = .shared
             if let tex = device.makeTexture(descriptor: desc, iosurface: ioSurface, plane: 0) {
-                return tex
+                return (tex, nil)
             }
         }
 
@@ -1070,10 +1101,11 @@ final class MetalPipeline: @unchecked Sendable {
             if status == kCVReturnSuccess,
                let cvTextureIn,
                let tex = CVMetalTextureGetTexture(cvTextureIn) {
-                return tex
+                return (tex, cvTextureIn)
             }
         }
-        return copyBayerToTexture(pixelBuffer, slot: slot)
+        guard let tex = copyBayerToTexture(pixelBuffer, slot: slot) else { return nil }
+        return (tex, nil)
     }
 
     private func copyBayerToTexture(_ pixelBuffer: CVPixelBuffer, slot: Int = 0) -> MTLTexture? {
@@ -1097,7 +1129,7 @@ final class MetalPipeline: @unchecked Sendable {
             texture = newTex
         }
 
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)

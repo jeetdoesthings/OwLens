@@ -56,12 +56,7 @@ enum RecordingFormat: String, CaseIterable, Identifiable {
 
     var detailLabel: String { "\(width)×\(height)" }
 
-    var suggestedBitratePreset: BitratePreset {
-        switch self {
-        case .openGate: return .mbps150
-        case .hd169: return .mbps150
-        }
-    }
+    var suggestedBitratePreset: BitratePreset { .mbps100 }
 
     var maxBitratePreset: BitratePreset {
         // 200Mbps exceeds HEVC realtime encoder limits on iPhone — cap all at 150Mbps.
@@ -115,20 +110,6 @@ struct LensOption: Identifiable, Hashable {
     var baseMultiplier: Float = 1.0
 }
 
-enum PreviewDisplayMode: Int, CaseIterable, Identifiable {
-    case log = 0
-    case normalVideo = 1
-
-    var id: Int { rawValue }
-
-    var label: String {
-        switch self {
-        case .log: return "LOG"
-        case .normalVideo: return "VID"
-        }
-    }
-}
-
 // MARK: - Storage Estimator
 
 /// Utilities for querying free device storage and estimating remaining recording time.
@@ -165,7 +146,7 @@ enum StorageEstimator {
         bitratePreset: BitratePreset,
         includeAudio: Bool
     ) -> Double {
-        let audioBps: Double = includeAudio ? 128_000.0 : 0.0
+        let audioBps: Double = includeAudio ? 256_000.0 : 0.0
         let videoBps: Double
         switch codec {
         case .hevc:
@@ -189,14 +170,21 @@ enum StorageEstimator {
         return (videoBps + audioBps) / 8.0
     }
 
-    /// Computes usable recording time in seconds after reserving safety margin.
+    /// Free space must cover the rest of the recording and any export copy,
+    /// including footage already written to the temporary MOV.
     static func estimatedRemainingSeconds(
         availableBytes: Int64,
-        bytesPerSecond: Double
+        bytesPerSecond: Double,
+        destination: VideoSaveDestination = .files,
+        copiesToChosenFolder: Bool = false,
+        recordedBytes: Int64 = 0
     ) -> Int {
-        let usable = max(0, availableBytes - safetyReserveBytes)
-        guard bytesPerSecond > 0 else { return 0 }
-        return Int(Double(usable) / bytesPerSecond)
+        let needsCopy = destination == .photos || copiesToChosenFolder
+        let usable = max(0, Double(availableBytes) - Double(safetyReserveBytes)
+                         - (needsCopy ? Double(max(0, recordedBytes)) : 0))
+        guard bytesPerSecond.isFinite, bytesPerSecond > 0 else { return 0 }
+        let seconds = usable / (bytesPerSecond * (needsCopy ? 2 : 1))
+        return seconds >= Double(Int.max) ? Int.max : Int(seconds)
     }
 
     /// Formats remaining seconds into a concise display string (e.g. "45:12" or "1h 20m").

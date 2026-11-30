@@ -45,9 +45,10 @@ kernel void correctDefectPixelsBayer(
 
     float center = src.read(gid).r;
     float signalNorm = saturate((center - params.blackLevel) / max(params.whiteLevel - params.blackLevel, 1e-6f));
-    // Fade the correction out in highlights so a specular cannot toggle
-    // between its actual value and the neighborhood median on adjacent frames.
-    if (noise.denoiseStrength <= 0.001f || signalNorm >= 0.80f) {
+    // Fade ordinary correction out in highlights; treat strongly isolated
+    // saturation separately below.
+    if (noise.denoiseStrength <= 0.001f ||
+        (signalNorm >= 0.80f && signalNorm < 0.95f)) {
         dst.write(float4(center, 0.0f, 0.0f, 1.0f), gid);
         return;
     }
@@ -63,6 +64,30 @@ kernel void correctDefectPixelsBayer(
     float n1 = sampleBayerRaw(src, w, h, x, y,  2,  0);
     float n2 = sampleBayerRaw(src, w, h, x, y,  0, -2);
     float n3 = sampleBayerRaw(src, w, h, x, y,  0,  2);
+
+    // Preserve ordinary highlights. A saturated sensel surrounded by eight
+    // much darker sensels is a conservative candidate for a stuck pixel.
+    // A single-frame filter cannot distinguish every subpixel specular from
+    // a defect; require strong isolation and leave all other highlights alone.
+    if (signalNorm >= 0.80f) {
+        float corrected = center;
+        if (signalNorm >= 0.95f && x >= 2 && y >= 2 && x <= w - 2 && y <= h - 2) {
+            float nearbyMax = max(max(n0, n1), max(n2, n3));
+            float invRange = 1.0f / max(params.whiteLevel - params.blackLevel, 1e-6f);
+            if ((nearbyMax - params.blackLevel) * invRange < 0.25f) {
+                nearbyMax = max(nearbyMax, max(
+                    max(sampleBayerRaw(src, w, h, x, y, -1, 0), sampleBayerRaw(src, w, h, x, y, 1, 0)),
+                    max(sampleBayerRaw(src, w, h, x, y, 0, -1), sampleBayerRaw(src, w, h, x, y, 0, 1))));
+                float nearbyNorm = (nearbyMax - params.blackLevel) * invRange;
+                float isolation = 1.0f - smoothstep(0.15f, 0.25f, nearbyNorm);
+                float saturation = smoothstep(0.95f, 0.995f, signalNorm);
+                corrected = mix(center, 0.25f * (n0 + n1 + n2 + n3),
+                                isolation * saturation * saturate(noise.denoiseStrength));
+            }
+        }
+        dst.write(float4(corrected, 0.0f, 0.0f, 1.0f), gid);
+        return;
+    }
 
     // Fast 4-element sorting network: 5 min/max operations, zero loops, zero register spills
     float min01 = min(n0, n1);
@@ -158,9 +183,8 @@ static inline float3 encodeLogCurve(float3 rgb, int curveType) {
     constexpr float kPedestal = 95.0f / 1023.0f;
 
     float3 result;
-    float3 clamped = max(rgb, float3(0.0));
     for (int i = 0; i < 3; i++) {
-        float lin = clamped[i];
+        float lin = rgb[i];
         if (lin >= 0.01125f) {
             result[i] = metal::fma(metal::log10((lin + 0.01f) * kInv19), kScale, kOffset);
         } else {
@@ -313,22 +337,22 @@ kernel void debayerFusedLog(
         dGain = channelScale.g * (yEven ? gmGb : gmGr);
     }
 
-    nb.c00 = max((nb.c00 - black) * cGain, 0.0f);
-    nb.cN2 = max((nb.cN2 - black) * cGain, 0.0f);
-    nb.cS2 = max((nb.cS2 - black) * cGain, 0.0f);
-    nb.cE2 = max((nb.cE2 - black) * cGain, 0.0f);
-    nb.cW2 = max((nb.cW2 - black) * cGain, 0.0f);
+    nb.c00 = (nb.c00 - black) * cGain;
+    nb.cN2 = (nb.cN2 - black) * cGain;
+    nb.cS2 = (nb.cS2 - black) * cGain;
+    nb.cE2 = (nb.cE2 - black) * cGain;
+    nb.cW2 = (nb.cW2 - black) * cGain;
 
-    nb.cE1 = max((nb.cE1 - black) * hGain, 0.0f);
-    nb.cW1 = max((nb.cW1 - black) * hGain, 0.0f);
+    nb.cE1 = (nb.cE1 - black) * hGain;
+    nb.cW1 = (nb.cW1 - black) * hGain;
 
-    nb.cN1 = max((nb.cN1 - black) * vGain, 0.0f);
-    nb.cS1 = max((nb.cS1 - black) * vGain, 0.0f);
+    nb.cN1 = (nb.cN1 - black) * vGain;
+    nb.cS1 = (nb.cS1 - black) * vGain;
 
-    nb.cNE = max((nb.cNE - black) * dGain, 0.0f);
-    nb.cNW = max((nb.cNW - black) * dGain, 0.0f);
-    nb.cSE = max((nb.cSE - black) * dGain, 0.0f);
-    nb.cSW = max((nb.cSW - black) * dGain, 0.0f);
+    nb.cNE = (nb.cNE - black) * dGain;
+    nb.cNW = (nb.cNW - black) * dGain;
+    nb.cSE = (nb.cSE - black) * dGain;
+    nb.cSW = (nb.cSW - black) * dGain;
 
     // ── Directional Demosaic (Malvar-He-Cutler) on WB-equalized gradients ──
     float r, g, b;
@@ -349,10 +373,6 @@ kernel void debayerFusedLog(
             b = Color_at_G_H; g = nb.c00; r = Color_at_G_V;
         }
     }
-
-    r = max(r, 0.0f);
-    g = max(g, 0.0f);
-    b = max(b, 0.0f);
 
     float3 gain = float3(1.0f);
     if (lsc.useGainMap == 0) {
@@ -382,7 +402,8 @@ kernel void debayerFusedLog(
 
     // ── Color Correction Matrix (Sensor Native → Target Gamut e.g. BT.2020) ──
     rgb = colorMatrix * rgb;
-    rgb = max(rgb, float3(0.0));
+    // Preserve signed scene-linear values through the gamut transform.
+    // Both log curves have defined encoding below zero reflectance.
 
     // ── Highlight White-Point Neutralization (Anti-Magenta / Anti-Cyan) ──
     // When physical sensor photosites approach saturation, Green clips
@@ -423,6 +444,12 @@ kernel void convertRgba16FloatToBgra8(
 {
     if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
     dst.write(src.read(gid), gid);
+}
+
+// CVPixelBuffer x420/x422 stores the 10-bit sample in bits 15:6.
+// Quantize in the 10-bit domain before converting to a 16-bit UNORM.
+static inline float pack10VideoRange(float code) {
+    return round(code) * (64.0f / 65535.0f);
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -473,17 +500,17 @@ kernel void convertRgbTo420YpCbCr10(
     // 10-bit Video Range quantization (SMPTE / ITU standard):
     // Y: 64 to 940 (range = 876) -> [64..940] / 65535 * 64
     // Cb, Cr: 64 to 960 (range = 896, center = 512) -> [64..960] / 65535 * 64
-    constexpr float kScaleY = (876.0f * 64.0f) / 65535.0f;
-    constexpr float kOffsetY = (64.0f * 64.0f) / 65535.0f;
-    constexpr float kScaleC = (896.0f * 64.0f) / 65535.0f;
-    constexpr float kOffsetC = (512.0f * 64.0f) / 65535.0f;
+    constexpr float kScaleY = 876.0f;
+    constexpr float kOffsetY = 64.0f;
+    constexpr float kScaleC = 896.0f;
+    constexpr float kOffsetC = 512.0f;
     constexpr float kInvChromaB = 1.0f / 1.8814f;
     constexpr float kInvChromaR = 1.0f / 1.4746f;
 
-    float normY00 = metal::fma(saturate(y00), kScaleY, kOffsetY);
-    float normY10 = metal::fma(saturate(y10), kScaleY, kOffsetY);
-    float normY01 = metal::fma(saturate(y01), kScaleY, kOffsetY);
-    float normY11 = metal::fma(saturate(y11), kScaleY, kOffsetY);
+    float normY00 = pack10VideoRange(metal::fma(saturate(y00), kScaleY, kOffsetY));
+    float normY10 = pack10VideoRange(metal::fma(saturate(y10), kScaleY, kOffsetY));
+    float normY01 = pack10VideoRange(metal::fma(saturate(y01), kScaleY, kOffsetY));
+    float normY11 = pack10VideoRange(metal::fma(saturate(y11), kScaleY, kOffsetY));
 
     uint dstYW = dstY.get_width();
     uint dstYH = dstY.get_height();
@@ -515,28 +542,11 @@ kernel void convertRgbTo420YpCbCr10(
     float cb = (avgRGB.b - avgY) * kInvChromaB;
     float cr = (avgRGB.r - avgY) * kInvChromaR;
 
-    // Log shadow chroma noise gating:
-    // When log encoding is active, residual sensor read noise around the log black pedestal
-    // causes high-frequency temporal chroma fluctuations. Gate only the first few percent above
-    // the pedestal so true colours (including deep blues and warm highlights) are never touched.
-    float logPedestal = 0.0f;
-    if (curveType == 3) {
-        logPedestal = 0.1505f; // Apple Log
-    } else if (curveType == 2) {
-        logPedestal = 0.0929f; // S-Log3
-    }
-    if (logPedestal > 0.0f && avgY < (logPedestal + 0.006f)) {
-        float chromaGate = smoothstep(logPedestal + 0.0005f, logPedestal + 0.006f, avgY);
-        cb *= chromaGate;
-        cr *= chromaGate;
-    }
+    // Preserve log shadow chroma, including values below the black pedestal.
+    // Noise reduction belongs upstream; gating here discards signed log colour.
 
-    // NOTE: the former >78% IRE chroma attenuation has been removed. It was a workaround for
-    // HEVC 4:2:0 inter-frame quantization and visibly desaturated warm highlights. ProRes 422 HQ
-    // (and the corrected 10-bit HEVC path) preserve the full highlight chroma instead.
-
-    float normCb = metal::fma(clamp(cb, -0.5f, 0.5f), kScaleC, kOffsetC);
-    float normCr = metal::fma(clamp(cr, -0.5f, 0.5f), kScaleC, kOffsetC);
+    float normCb = pack10VideoRange(metal::fma(clamp(cb, -0.5f, 0.5f), kScaleC, kOffsetC));
+    float normCr = pack10VideoRange(metal::fma(clamp(cr, -0.5f, 0.5f), kScaleC, kOffsetC));
 
     dstUV.write(float4(normCb, normCr, 0.0f, 1.0f), gid);
 }
@@ -578,20 +588,20 @@ kernel void convertRgbTo422YpCbCr10(
     float y0 = dot(p0, wY);
     float y1 = dot(p1, wY);
 
-    constexpr float kScaleY = (876.0f * 64.0f) / 65535.0f;
-    constexpr float kOffsetY = (64.0f * 64.0f) / 65535.0f;
-    constexpr float kScaleC = (896.0f * 64.0f) / 65535.0f;
-    constexpr float kOffsetC = (512.0f * 64.0f) / 65535.0f;
+    constexpr float kScaleY = 876.0f;
+    constexpr float kOffsetY = 64.0f;
+    constexpr float kScaleC = 896.0f;
+    constexpr float kOffsetC = 512.0f;
     float kInvChromaB = is709 ? (1.0f / 1.8556f) : (1.0f / 1.8814f);
     float kInvChromaR = is709 ? (1.0f / 1.5748f) : (1.0f / 1.4746f);
 
     uint dstYW = dstY.get_width();
     uint dstYH = dstY.get_height();
     if (x0 < dstYW && y < dstYH) {
-        dstY.write(float4(metal::fma(saturate(y0), kScaleY, kOffsetY), 0.0f, 0.0f, 1.0f), uint2(x0, y));
+        dstY.write(float4(pack10VideoRange(metal::fma(saturate(y0), kScaleY, kOffsetY)), 0.0f, 0.0f, 1.0f), uint2(x0, y));
     }
     if (x1 < dstYW && y < dstYH && x1 != x0) {
-        dstY.write(float4(metal::fma(saturate(y1), kScaleY, kOffsetY), 0.0f, 0.0f, 1.0f), uint2(x1, y));
+        dstY.write(float4(pack10VideoRange(metal::fma(saturate(y1), kScaleY, kOffsetY)), 0.0f, 0.0f, 1.0f), uint2(x1, y));
     }
 
     // Horizontally co-sited chroma: average the two luma columns covered by this sample.
@@ -600,21 +610,9 @@ kernel void convertRgbTo422YpCbCr10(
     float cb = (avgRGB.b - avgY) * kInvChromaB;
     float cr = (avgRGB.r - avgY) * kInvChromaR;
 
-    // Minimal shadow gate only; ProRes is intra-frame so highlight chroma needs no attenuation.
-    float logPedestal = 0.0f;
-    if (curveType == 3) {
-        logPedestal = 0.1505f;
-    } else if (curveType == 2) {
-        logPedestal = 0.0929f;
-    }
-    if (logPedestal > 0.0f && avgY < (logPedestal + 0.006f)) {
-        float chromaGate = smoothstep(logPedestal + 0.0005f, logPedestal + 0.006f, avgY);
-        cb *= chromaGate;
-        cr *= chromaGate;
-    }
-
-    float normCb = metal::fma(clamp(cb, -0.5f, 0.5f), kScaleC, kOffsetC);
-    float normCr = metal::fma(clamp(cr, -0.5f, 0.5f), kScaleC, kOffsetC);
+    // As in 4:2:0, retain signed log shadow chroma.
+    float normCb = pack10VideoRange(metal::fma(clamp(cb, -0.5f, 0.5f), kScaleC, kOffsetC));
+    float normCr = pack10VideoRange(metal::fma(clamp(cr, -0.5f, 0.5f), kScaleC, kOffsetC));
     dstUV.write(float4(normCb, normCr, 0.0f, 1.0f), gid);
 }
 
@@ -640,6 +638,25 @@ struct DisplayUniforms {
     int  flip180;
 };
 
+// Alpha stores the inverse sensor clipping mask. Unlike RGB, it must not be
+// averaged away by downsampling. Inspect the texels covered by this pixel,
+// including partial coverage at the image edges.
+static inline float minimumClippingAlpha(texture2d<float, access::sample> tex,
+                                         float2 center, float2 footprint) {
+    int2 last = int2(tex.get_width(), tex.get_height()) - 1;
+    float2 halfFootprint = 0.5f * footprint;
+    int2 lo = clamp(int2(floor(center - halfFootprint)), int2(0), last);
+    int2 hi = clamp(int2(ceil(center + halfFootprint)) - 1, lo, last);
+    float a = 1.0f;
+    for (int y = lo.y; y <= hi.y; ++y) {
+        for (int x = lo.x; x <= hi.x; ++x) {
+            a = min(a, tex.read(uint2(x, y)).a);
+            if (a <= 0.0f) return 0.0f;
+        }
+    }
+    return saturate(a);
+}
+
 fragment float4 displayFragment(
     VertexOut in [[stage_in]],
     texture2d<float> tex [[texture(0)]],
@@ -656,7 +673,17 @@ fragment float4 displayFragment(
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     float4 color = tex.sample(s, uv);
     
-    float clipStrength = saturate(1.0f - color.a);
+    float clipStrength = 0.0f;
+    if (uniforms.showClipping > 0) {
+        float2 sourceSize = float2(tex.get_width(), tex.get_height());
+        float2 footprint = sourceSize / float2(uniforms.destSize);
+        float maskAlpha = color.a <= 0.0f ? 0.0f : minimumClippingAlpha(tex, uv * sourceSize, footprint);
+        clipStrength = saturate(1.0f - min(color.a, maskAlpha));
+        // Also catch clipping at the actual encoded ceiling, independently
+        // of whether the sensor reached its DNG white level.
+        float encodedPeak = max(color.r, max(color.g, color.b));
+        clipStrength = max(clipStrength, smoothstep(0.995f, 1.0f, encodedPeak));
+    }
     
     float3 finalColor = color.rgb;
 
@@ -696,8 +723,6 @@ fragment float4 displayFragment(
         } else {
             linear = finalColor;
         }
-        linear = max(linear, float3(0.0f));
-
         // Linear BT.2020 (D65) -> linear BT.709 (D65), column-major.
         const float3x3 bt2020To709 = float3x3(
             float3( 1.660491f, -0.124550f, -0.018151f),
@@ -720,6 +745,14 @@ fragment float4 displayFragment(
         } else {
             rgb709 = bt2020To709 * linear;
         }
+        // Lens-shading compensation, white balance and the monitor transform
+        // can clip Rec.709 whites before the underlying LOG signal clips.
+        // Warn in this monitoring mode only; do not flag recoverable LOG
+        // highlights just because their scene-linear reflectance exceeds 1.
+        if (uniforms.showClipping > 0) {
+            float displayPeak = max(rgb709.r, max(rgb709.g, rgb709.b));
+            clipStrength = max(clipStrength, smoothstep(0.995f, 1.0f, displayPeak));
+        }
         rgb709 = saturate(rgb709);
 
         // ITU-R BT.709 OETF (not the similar-but-different 2.2 display gamma).
@@ -734,7 +767,9 @@ fragment float4 displayFragment(
     float zebraAlpha = 0.0f;
     if (uniforms.showClipping > 0 && clipStrength > 0.0f) {
         float stripe = step(0.5f, fract((in.position.x + in.position.y) / 14.0f));
-        zebraAlpha = stripe * 0.85f * clipStrength;
+        // A faint tint between stripes keeps narrow highlights visible even
+        // when they happen to fall entirely in the gap of a stripe.
+        zebraAlpha = mix(0.18f, 1.0f, stripe) * 0.85f * clipStrength;
     }
 
     // ── Cinema 3x3 Sobel Focus Peaking ──
@@ -814,6 +849,10 @@ struct CropParams {
     float startX;
     float startY;
     int   flip180;
+    int   preserveClipping;
+    int   rawBinScale;
+    float blackLevel;
+    float whiteLevel;
 };
 
 static inline float4 sampleCrop(
@@ -826,6 +865,18 @@ static inline float4 sampleCrop(
 
     float srcX = metal::fma(effectiveX, crop.scaleX, crop.startX);
     float srcY = metal::fma(effectiveY, crop.scaleY, crop.startY);
+
+    // Common case: recording Open Gate after 2x CFA binning. At texel
+    // centers the bilinear RGB sample and the clipping footprint both
+    // resolve to the same single source texel. Avoid both the sampler
+    // and the dynamic clipping scan without changing their result.
+    if (crop.scaleX == 1.0f && crop.scaleY == 1.0f &&
+        fract(crop.startX) == 0.5f && fract(crop.startY) == 0.5f) {
+        int2 last = int2(src.get_width(), src.get_height()) - 1;
+        float4 direct = src.read(uint2(clamp(int2(floor(float2(srcX, srcY))), int2(0), last)));
+        direct.a = saturate(direct.a);
+        return direct;
+    }
 
     float4 result;
     // An aligned 2:1 reduction is an exact 2x2 box average with one bilinear tap.
@@ -847,25 +898,40 @@ static inline float4 sampleCrop(
         result = src.sample(s, float2(srcX, srcY));
     }
 
-    result.rgb = max(result.rgb, float3(0.0f));
     result.a = saturate(result.a);
+    if (crop.preserveClipping != 0 && result.a > 0.0f) {
+        result.a = min(result.a, minimumClippingAlpha(src, float2(srcX, srcY),
+                                                     float2(crop.scaleX, crop.scaleY)));
+    }
     return result;
 }
 
-kernel void cropAndResampleCatmullRom(
-    texture2d<float, access::sample> src [[texture(0)]],
+kernel void sampleScopePixels(
+    texture2d<float, access::read> src [[texture(0)]],
     texture2d<float, access::write> dst [[texture(1)]],
-    constant CropParams &crop [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]])
 {
     uint2 size(dst.get_width(), dst.get_height());
     if (any(gid >= size)) return;
-    dst.write(sampleCrop(src, crop, size, gid), gid);
+    uint2 sourceSize(src.get_width(), src.get_height());
+    uint2 lo = gid * sourceSize / size;
+    uint2 hi = (gid + 1u) * sourceSize / size;
+    uint2 span = max(hi - lo, uint2(1u));
+    // Stable hash per cell avoids a fixed sampling phase on periodic patterns.
+    uint seed = gid.x * 0x9e3779b9u ^ gid.y * 0x85ebca6bu;
+    seed ^= seed >> 16u;
+    seed *= 0x7feb352du;
+    seed ^= seed >> 15u;
+    seed *= 0x846ca68bu;
+    seed ^= seed >> 16u;
+    uint2 offset = uint2(seed & 0xffffu, seed >> 16u) % span;
+    dst.write(src.read(min(lo + offset, sourceSize - 1u)), gid);
 }
 
 kernel void cropAndEncodeLog(
     texture2d<float, access::sample> src [[texture(0)]],
     texture2d<float, access::write> dst [[texture(1)]],
+    texture2d<float, access::read> fullRaw [[texture(2)]],
     constant CropParams &crop [[buffer(0)]],
     constant int &curveType [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]])
@@ -874,6 +940,31 @@ kernel void cropAndEncodeLog(
     if (any(gid >= size)) return;
     // Match the previous RGBA16Float crop intermediate's rounding in registers.
     float4 linear = float4(half4(sampleCrop(src, crop, size, gid)));
+    // If the RGB path bins Bayer samples, averaging can conceal a saturated
+    // sensel. Read the corresponding unbinned footprint for monitoring only.
+    if (crop.preserveClipping != 0 && crop.rawBinScale > 1 && linear.a > 0.0f) {
+        float2 p = crop.flip180 ? float2(size - 1u - gid) : float2(gid);
+        float2 scale = float2(crop.scaleX, crop.scaleY) * float(crop.rawBinScale);
+        float2 center = p * scale + float2(crop.startX, crop.startY) * float(crop.rawBinScale);
+        int2 last = int2(fullRaw.get_width(), fullRaw.get_height()) - 1;
+        int2 lo = clamp(int2(floor(center - 0.5f * scale)), int2(0), last);
+        int2 hi = clamp(int2(ceil(center + 0.5f * scale)) - 1, lo, last);
+        float peak = crop.blackLevel;
+        // Exactly aligned 2x2 footprint (the normal binned Open Gate
+        // recording path). Four explicit reads avoid two dynamic loops.
+        if (all(hi - lo == int2(1))) {
+            peak = max(max(fullRaw.read(uint2(lo)).r, fullRaw.read(uint2(hi)).r),
+                       max(fullRaw.read(uint2(hi.x, lo.y)).r, fullRaw.read(uint2(lo.x, hi.y)).r));
+        } else {
+            for (int y = lo.y; y <= hi.y; ++y) {
+                for (int x = lo.x; x <= hi.x; ++x) {
+                    peak = max(peak, fullRaw.read(uint2(x, y)).r);
+                }
+            }
+        }
+        float rawPeak = saturate((peak - crop.blackLevel) / max(crop.whiteLevel - crop.blackLevel, 1e-6f));
+        linear.a = min(linear.a, 1.0f - smoothstep(0.975f, 0.995f, rawPeak));
+    }
     dst.write(float4(encodeLogCurve(linear.rgb, curveType), linear.a), gid);
 }
 

@@ -34,6 +34,7 @@ struct RawFrameData {
     let appleWideGamutMatrix: simd_float3x3?
     let timestamp: CMTime
     let recordingSessionID: UInt64
+    let lensID: String
     let kelvin: Float?
     let tint: Float?
     let isLowLatencyUltraWide: Bool
@@ -54,10 +55,35 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private var audioInput: AVCaptureDeviceInput?
     private var captureTimer: DispatchSourceTimer?
     private var captureTickID: UInt64 = 0
+    private var timerGeneration: UInt64 = 0
+    // captureQueue owns the next deadline. The pending tick is protected by
+    // captureLock so a delegate can wake a waiting ultra-wide request once.
+    private var nextUltraWideCaptureAt: DispatchTime = .now()
+    private var pendingSlotWakeTick: UInt64?
     private let captureQueue = DispatchQueue(label: "raw.capture.queue", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "raw.audio.queue", qos: .userInitiated)
 
     private let captureLock = OSAllocatedUnfairLock()
+    // A lens/stop transition must not clear calibration or buffer pools while
+    // an old photo callback is still using them. Never hold this lock while
+    // calling AVFoundation session configuration or stopRunning.
+    private let photoProcessingLock = NSLock()
+    private struct ShotState {
+        let camera: AVCaptureDevice
+        var iso: Float
+        var exposureDuration: Double
+        var gains: AVCaptureDevice.WhiteBalanceGains
+    }
+    private var shotStates: [Int64: ShotState] = [:]
+    private var isConfigured = false
+    private var lastConfiguredLensID: String?
+    private var wantsRunningSession = false
+    // Owned exclusively by captureQueue. Reapply these values whenever a
+    // session or lens is reconfigured, never substitute continuous AE.
+    private var requestedISO: Float = 100
+    private var requestedShutterAngle: Float = 180
+    private var exposureFailureReported = false
+    private var lastExposureRestoreAttempt: CFTimeInterval = 0
     /// Sensor-stage in-flight counter: tracks active physical exposure and sensor readout.
     /// Released immediately when `didCapturePhotoFor` fires.
     private var maxSensorInFlight = 2
@@ -74,7 +100,9 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private var recordingRawFrames = 0
     private var recordingCopyMilliseconds = 0.0
     private var recordingMaxCopyMilliseconds = 0.0
+    private var recordingMetadataMilliseconds = 0.0
     private var recordingExposureGaps = 0
+    private var firstRecordingExposure = CMTime.invalid
     private var lastRecordingExposure = CMTime.invalid
     private var recordingSessionCounter: UInt64 = 0
     private var currentRecordingSessionID: UInt64 = 0
@@ -86,12 +114,14 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 
     var onRawFrameData: ((RawFrameData) -> Void)?
     var onAudioSample: ((CMSampleBuffer) -> Void)?
+    var onManualExposureFailure: (@Sendable (String) -> Void)?
 
     private var rawPixelFormat: OSType = 0
     private var formatCFAPattern: Int32 = 0
     private let targetFPS = CaptureFrameRate.fps24.rawValue
     private let minFrameInterval = 1.0 / CaptureFrameRate.fps24.rawValue
     private var selectedAudioPortUID: String?
+    private var audioInputAttached = false
     private var isReconfiguringAudio = false
     /// Whether the capture timer runs in recording mode (tighter settings).
     private var isRecordingMode = false
@@ -128,6 +158,8 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private var cachedGainMapsByLens: [String: DNGGainMap] = [:]
     private var attemptedGainMapLenses: Set<String> = []
     private var lastWBGains: AVCaptureDevice.WhiteBalanceGains?
+    private var targetKelvin: Float?
+    private var targetTint: Float?
 
     private static let gainMapDefaultsPrefix = "OwLens.FactoryGainMap.v1."
 
@@ -150,6 +182,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 
     private func extractGainMapIfNeeded(
         from photo: AVCapturePhoto,
+        dngMetadata: [String: Any]?,
         lensID: String,
         cfaPattern: Int32,
         rawWidth: Int,
@@ -166,8 +199,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         guard shouldExtract else { return existing }
 
         let extracted: DNGGainMap? = autoreleasepool {
-            if let dng = photo.metadata["{DNG}"] as? [String: Any],
-               let opcodeData = dng["OpcodeList2"] as? Data,
+            if let opcodeData = dngMetadata?["OpcodeList2"] as? Data,
                let parsed = DNGGainMapParser.parseOpcodeList(
                    opcodeData,
                    cfaPattern: cfaPattern,
@@ -236,6 +268,72 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     // MARK: - Session Configuration
 
     func configureSession() throws {
+        try captureQueue.sync {
+            guard !isConfigured else { return }
+            try configureSessionOnQueue()
+            isConfigured = true
+        }
+    }
+
+    /// Rebuild an unusable capture graph while keeping the session instance
+    /// (and thus existing notification subscriptions) intact. Stop recording
+    /// and close its capture tail before asking for a resumed session.
+    func recoverSession(resume: Bool, completion: @escaping @Sendable (Error?) -> Void) {
+        captureQueue.async { [self] in
+            guard !captureLock.withLock({ isRecordingMode }) else {
+                let error = NSError(domain: "OwLens", code: 9, userInfo: [NSLocalizedDescriptionKey: "Stop recording before recovering the camera"])
+                DispatchQueue.main.async { completion(error) }
+                return
+            }
+            resetGraphOnQueue()
+            do {
+                try configureSessionOnQueue()
+                isConfigured = true
+                if resume {
+                    wantsRunningSession = true
+                    session.startRunning()
+                    guard session.isRunning else {
+                        throw NSError(domain: "OwLens", code: 10, userInfo: [NSLocalizedDescriptionKey: "Camera session could not restart"])
+                    }
+                    startFrameTimer()
+                }
+                DispatchQueue.main.async { completion(nil) }
+            } catch {
+                if isConfigured { resetGraphOnQueue() }
+                DispatchQueue.main.async { completion(error) }
+            }
+        }
+    }
+
+    /// Only on captureQueue, outside a configuration transaction. Never hold
+    /// photoProcessingLock across AVFoundation stop/configuration calls.
+    private func resetGraphOnQueue() {
+        isConfigured = false
+        wantsRunningSession = false
+        captureTimer?.cancel()
+        captureTimer = nil
+        timerGeneration &+= 1
+        captureTickID &+= 1
+        invalidatePendingCaptures()
+        if session.isRunning { session.stopRunning() }
+        audioOutput.setSampleBufferDelegate(nil, queue: nil)
+        session.beginConfiguration()
+        for input in session.inputs { session.removeInput(input) }
+        for output in session.outputs { session.removeOutput(output) }
+        session.commitConfiguration()
+        videoInput = nil
+        audioInput = nil
+        device = nil
+        selectedAudioPortUID = nil
+        captureLock.withLock { audioInputAttached = false }
+        rawPixelFormat = 0
+        formatCFAPattern = 0
+        cachedLSC = .zero
+        cachedShutterSoundSuppression = false
+        resetLensCalibration()
+    }
+
+    private func configureSessionOnQueue() throws {
         // Activate .playAndRecord audio session early — this suppresses the
         // system shutter sound that otherwise fires 24×/sec during RAW burst.
         do {
@@ -273,52 +371,64 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 
         // Build graph under begin/commit, then resolve Bayer *after* commit.
         // availableRawPhotoPixelFormatTypes is often empty *inside* beginConfiguration.
-        session.beginConfiguration()
-        session.sessionPreset = .photo
-
         let lenses = Self.discoverBackLenses()
         // Prefer Wide (most reliable Bayer), then Tele, then Ultra Wide — single-lens only.
         let ordered = lenses.sorted { a, b in
-            Self.singleLensSortKey(a.deviceType) < Self.singleLensSortKey(b.deviceType)
+            if let preferred = lastConfiguredLensID, (a.uniqueID == preferred) != (b.uniqueID == preferred) {
+                return a.uniqueID == preferred
+            }
+            return Self.singleLensSortKey(a.deviceType) < Self.singleLensSortKey(b.deviceType)
         }
 
         guard let firstLens = ordered.first,
               let camera = Self.requireSingleLensDevice(uniqueID: firstLens.uniqueID) else {
-            session.commitConfiguration()
             throw NSError(domain: "OwLens", code: 1, userInfo: [NSLocalizedDescriptionKey: "No single-lens back camera found"])
         }
+        let input = try AVCaptureDeviceInput(device: camera)
         self.device = camera
         self.updateCachedLSC(for: camera)
         Self.logSelectedCamera(camera, context: "configureSession")
 
-        let input = try AVCaptureDeviceInput(device: camera)
-        guard session.canAddInput(input) else {
-            session.commitConfiguration()
-            throw NSError(domain: "OwLens", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot add camera input"])
+        var completed = false
+        defer {
+            if !completed {
+                resetGraphOnQueue()
+            }
         }
-        session.addInput(input)
-        self.videoInput = input
+        do {
+            session.beginConfiguration()
+            defer { session.commitConfiguration() }
+            session.sessionPreset = .photo
+            guard session.canAddInput(input) else {
+                throw NSError(domain: "OwLens", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot add camera input"])
+            }
+            session.addInput(input)
+            self.videoInput = input
 
-        guard session.canAddOutput(photoOutput) else {
-            session.commitConfiguration()
-            throw NSError(domain: "OwLens", code: 3, userInfo: [NSLocalizedDescriptionKey: "Cannot add photo output"])
-        }
-        session.addOutput(photoOutput)
+            guard session.canAddOutput(photoOutput) else {
+                throw NSError(domain: "OwLens", code: 3, userInfo: [NSLocalizedDescriptionKey: "Cannot add photo output"])
+            }
+            session.addOutput(photoOutput)
 
-        photoOutput.maxPhotoQualityPrioritization = .speed
-        maxSensorInFlight = 2
-        maxISPInFlight = 5
- 
-        // Mic + audio output
-        if let defaultMic = AVCaptureDevice.default(for: .audio) {
-            try attachAudioDevice(defaultMic)
-        }
-        audioOutput.setSampleBufferDelegate(self, queue: audioQueue)
-        if session.canAddOutput(audioOutput) {
-            session.addOutput(audioOutput)
-        }
+            photoOutput.maxPhotoQualityPrioritization = .speed
+            maxSensorInFlight = 2
+            maxISPInFlight = 5
 
-        session.commitConfiguration()
+            // Mic permission or attachment failure must not block video.
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+               let defaultMic = AVCaptureDevice.default(for: .audio) {
+                do { try attachAudioDevice(defaultMic) }
+                catch { print("[CaptureController] Mic unavailable: \(error)") }
+            }
+            audioOutput.setSampleBufferDelegate(self, queue: audioQueue)
+            if session.canAddOutput(audioOutput) {
+                session.addOutput(audioOutput)
+            } else if let input = audioInput {
+                session.removeInput(input)
+                audioInput = nil
+                captureLock.withLock { audioInputAttached = false }
+            }
+        }
         // Use the active camera's maximum native RAW dimension. On this device that
         // is 12 MP, so capture remains full quality without artificial downscaling.
         if #available(iOS 16.0, *) {
@@ -338,20 +448,24 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         lockSensorToTargetFPS(on: camera, fps: targetFPS)
 
         try resolveBayerRAWOrThrow(allowFallbackToOtherLenses: true)
+        // RAW discovery may have switched the physical input.
+        refreshPhotoDimensions()
 
         // Burst helpers only after Bayer is confirmed
         enableBurstHelpersIfSafe()
         prepareRAWPhotoResources()
 
         let audioSession = AVAudioSession.sharedInstance()
-        if let current = audioSession.currentRoute.inputs.first {
+        if audioInput != nil, let current = audioSession.currentRoute.inputs.first {
             selectedAudioPortUID = current.uid
             print("[CaptureController] Initial active audio input: \(current.portName) (\(current.portType.rawValue)) uid=\(current.uid)")
-        } else if let builtIn = audioSession.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+        } else if audioInput != nil, let builtIn = audioSession.availableInputs?.first(where: { $0.portType == .builtInMic }) {
             selectedAudioPortUID = builtIn.uid
             try? audioSession.setPreferredInput(builtIn)
         }
 
+        completed = true
+        lastConfiguredLensID = device?.uniqueID
         print("[CaptureController] Ready. singleLensTypes=\(lenses.map { Self.deviceTypeLabel($0.deviceType) }.joined(separator: ", ")) Bayer=\(fourCC(rawPixelFormat)) sensorInFlight=\(maxSensorInFlight) ispInFlight=\(maxISPInFlight)")
     }
 
@@ -411,6 +525,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func updateCachedMaxPhotoDimensions() {
+        cachedMaxPhotoDimensions = nil
         if #available(iOS 16.0, *) {
             if let dev = device {
                 let supported = dev.activeFormat.supportedMaxPhotoDimensions
@@ -429,6 +544,34 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         if #available(iOS 18.0, *) {
             cachedShutterSoundSuppression = photoOutput.isShutterSoundSuppressionSupported
         }
+    }
+
+    private func refreshPhotoDimensions() {
+        updateCachedMaxPhotoDimensions()
+        if #available(iOS 16.0, *), let dimensions = cachedMaxPhotoDimensions {
+            photoOutput.maxPhotoDimensions = dimensions
+        }
+    }
+
+    private func resetLensCalibration() {
+        cachedBlackLevel = nil
+        cachedWhiteLevel = nil
+        cachedISO = nil
+        cachedCFAPattern = nil
+        cachedKelvin = nil
+        cachedTint = nil
+        cachedFM1 = nil
+        cachedFM2 = nil
+        cachedColorMatrices = nil
+        lastComputedMatrixKelvin = nil
+        lastWBGains = nil
+        targetKelvin = nil
+        targetTint = nil
+        cachedMaxPhotoDimensions = nil
+        bayerBufferPool = nil
+        bayerPoolW = 0
+        bayerPoolH = 0
+        bayerPoolFormat = 0
     }
 
     private func bayerFormatsAvailable() -> [OSType] {
@@ -508,7 +651,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         print("[CaptureController] Selected Bayer RAW: \(fourCC(rawFormat)) CFA=\(formatCFAPattern)")
     }
 
-    /// Synchronous lens swap for setup recovery (capture queue not required).
+    /// Synchronous lens swap for setup recovery on captureQueue.
     private func switchVideoDeviceSync(to camera: AVCaptureDevice) -> Bool {
         guard Self.isAllowedSingleLens(camera.deviceType), !camera.isVirtualDevice else {
             print("[CaptureController] switchVideoDeviceSync rejected multi-cam/virtual \(Self.deviceTypeLabel(camera.deviceType))")
@@ -522,7 +665,13 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 session.removeInput(old)
             }
             guard session.canAddInput(newInput) else {
-                if let old = videoInput { session.addInput(old) }
+                if let old = videoInput, session.canAddInput(old) {
+                    session.addInput(old)
+                } else {
+                    videoInput = nil
+                    device = nil
+                    rawPixelFormat = 0
+                }
                 session.commitConfiguration()
                 return false
             }
@@ -530,9 +679,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             videoInput = newInput
             device = camera
             updateCachedLSC(for: camera)
-            cachedKelvin = nil
-            cachedTint = nil
-            lastWBGains = nil
+            resetLensCalibration()
             session.sessionPreset = .photo
             photoOutput.maxPhotoQualityPrioritization = .speed
             if #available(iOS 17.0, *) {
@@ -543,12 +690,12 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             maxSensorInFlight = 2
             maxISPInFlight = 5
             session.commitConfiguration()
+            refreshPhotoDimensions()
             try? applyDefaultCameraModes(on: camera)
             lockSensorToTargetFPS(on: camera, fps: targetFPS)
             enableBurstHelpersIfSafe()
             return true
         } catch {
-            session.commitConfiguration()
             return false
         }
     }
@@ -616,17 +763,60 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 
     private func applyDefaultCameraModes(on camera: AVCaptureDevice) throws {
         try camera.lockForConfiguration()
+        defer { camera.unlockForConfiguration() }
         if camera.isFocusModeSupported(.autoFocus) {
             camera.focusMode = .autoFocus
         }
-        if camera.isExposureModeSupported(.continuousAutoExposure) {
-            camera.exposureMode = .continuousAutoExposure
-        }
+        try applyRequestedExposureLocked(on: camera)
         if camera.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
             camera.whiteBalanceMode = .continuousAutoWhiteBalance
         }
-        // Slightly higher ISO / shorter shutter can reduce sensor readout wait in auto mode
-        camera.unlockForConfiguration()
+    }
+
+    /// Called only with the device configuration lock held on captureQueue.
+    private func applyRequestedExposureLocked(on camera: AVCaptureDevice) throws {
+        guard camera.isExposureModeSupported(.custom) else {
+            throw NSError(domain: "OwLens", code: 115, userInfo: [
+                NSLocalizedDescriptionKey: "Manual ISO and shutter are unavailable on this lens."
+            ])
+        }
+        let format = camera.activeFormat
+        let iso = max(format.minISO, min(format.maxISO, requestedISO))
+        let seconds = Double(requestedShutterAngle) / 360.0 / targetFPS
+        let duration = CMTimeMakeWithSeconds(seconds, preferredTimescale: 1_000_000)
+        let clampedDuration = CMTimeMaximum(format.minExposureDuration, CMTimeMinimum(duration, format.maxExposureDuration))
+        lastExposureRestoreAttempt = CACurrentMediaTime()
+        camera.setExposureModeCustom(duration: clampedDuration, iso: iso, completionHandler: nil)
+        exposureFailureReported = false
+    }
+
+    private func restoreRequestedExposure(on camera: AVCaptureDevice) -> Bool {
+        do {
+            try camera.lockForConfiguration()
+            defer { camera.unlockForConfiguration() }
+            try applyRequestedExposureLocked(on: camera)
+            return true
+        } catch {
+            if !exposureFailureReported {
+                exposureFailureReported = true
+                print("[CaptureController] Manual exposure failed: \(error)")
+                onManualExposureFailure?(error.localizedDescription)
+            }
+            return false
+        }
+    }
+
+    /// Serialize manual exposure with graph changes and RAW submissions.
+    func setManualExposure(iso: Float, shutterAngle: Float) {
+        guard iso.isFinite, iso > 0, shutterAngle.isFinite, shutterAngle > 0 else { return }
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            self.requestedISO = iso
+            self.requestedShutterAngle = min(360, shutterAngle)
+            if let camera = self.device {
+                _ = self.restoreRequestedExposure(on: camera)
+            }
+        }
     }
 
     // MARK: - Lenses (single physical cameras ONLY)
@@ -824,14 +1014,18 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     var currentLensUniqueID: String? { device?.uniqueID }
 
     func selectLens(uniqueID: String, completion: (@Sendable (Error?) -> Void)? = nil) {
-        if uniqueID == device?.uniqueID {
-            completion?(nil)
-            return
-        }
-
         captureQueue.async { [weak self] in
             guard let self else {
                 completion?(nil)
+                return
+            }
+            guard self.isConfigured, self.device != nil, self.rawPixelFormat != 0 else {
+                let error = NSError(domain: "OwLens", code: 9, userInfo: [NSLocalizedDescriptionKey: "Camera needs to be recovered before switching lenses"])
+                DispatchQueue.main.async { completion?(error) }
+                return
+            }
+            if uniqueID == self.device?.uniqueID {
+                DispatchQueue.main.async { completion?(nil) }
                 return
             }
 
@@ -842,16 +1036,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             self.captureTimer?.cancel()
             self.captureTimer = nil
             self.waitForInFlightClear(timeout: 0.5)
-            self.captureLock.withLock {
-                self.sensorActiveIDs.removeAll()
-                self.activeCaptureIDs.removeAll()
-            }
-
-            // Invalidate buffer pool from previous lens to reclaim memory immediately
-            self.bayerBufferPool = nil
-            self.bayerPoolW = 0
-            self.bayerPoolH = 0
-            self.bayerPoolFormat = 0
+            self.invalidatePendingCaptures()
 
             let previousInput = self.videoInput
             let previousDevice = self.device
@@ -876,6 +1061,10 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                         self.session.addInput(old)
                         self.videoInput = old
                         self.device = previousDevice
+                    } else {
+                        self.videoInput = nil
+                        self.device = nil
+                        self.rawPixelFormat = 0
                     }
                     self.session.commitConfiguration()
                     throw NSError(domain: "OwLens", code: 8, userInfo: [NSLocalizedDescriptionKey: "Cannot switch to this lens"])
@@ -907,38 +1096,38 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                             self.videoInput = old
                             self.device = prev
                             self.updateCachedLSC(for: prev)
+                        } else {
+                            self.videoInput = nil
+                            self.device = nil
+                            self.rawPixelFormat = 0
                         }
                         self.session.sessionPreset = .photo
                         self.photoOutput.maxPhotoQualityPrioritization = .speed
                         self.maxSensorInFlight = 2
                         self.maxISPInFlight = 5
                         self.session.commitConfiguration()
-                        try? self.applyDefaultCameraModes(on: prev)
-                        try? self.resolveBayerRAWOrThrow(allowFallbackToOtherLenses: false)
-                        self.enableBurstHelpersIfSafe()
+                        if self.videoInput != nil {
+                            self.refreshPhotoDimensions()
+                            try? self.applyDefaultCameraModes(on: prev)
+                            self.lockSensorToTargetFPS(on: prev, fps: self.targetFPS)
+                            do {
+                                try self.resolveBayerRAWOrThrow(allowFallbackToOtherLenses: false)
+                                self.enableBurstHelpersIfSafe()
+                            } catch {
+                                self.rawPixelFormat = 0
+                            }
+                        }
                     }
                     throw error
                 }
                 
-                self.cachedBlackLevel = nil
-                self.cachedWhiteLevel = nil
-                self.cachedISO = nil
-                self.cachedCFAPattern = nil
-                self.cachedKelvin = nil
-                self.cachedTint = nil
-                self.cachedFM1 = nil
-                self.cachedFM2 = nil
-                self.cachedColorMatrices = nil
-                self.lastComputedMatrixKelvin = nil
-                self.lastWBGains = nil
-                self.updateCachedMaxPhotoDimensions()
-                if #available(iOS 16.0, *), let maxDims = self.cachedMaxPhotoDimensions {
-                    self.photoOutput.maxPhotoDimensions = maxDims
-                }
+                self.resetLensCalibration()
+                self.refreshPhotoDimensions()
                 if #available(iOS 18.0, *) {
                     self.cachedShutterSoundSuppression = self.photoOutput.isShutterSoundSuppressionSupported
                 }
                 self.prepareRAWPhotoResources()
+                self.lastConfiguredLensID = camera.uniqueID
 
                 if wasRunning {
                     self.startFrameTimer()
@@ -946,7 +1135,13 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 print("[CaptureController] Lens → \(camera.localizedName)")
                 DispatchQueue.main.async { completion?(nil) }
             } catch {
-                if wasRunning { self.startFrameTimer() }
+                if self.device == nil || self.rawPixelFormat == 0 {
+                    self.resetGraphOnQueue()
+                } else if wasRunning {
+                    self.refreshPhotoDimensions()
+                    self.prepareRAWPhotoResources()
+                    self.startFrameTimer()
+                }
                 print("[CaptureController] Lens switch failed: \(error)")
                 DispatchQueue.main.async { completion?(error) }
             }
@@ -956,7 +1151,8 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     // MARK: - Audio sources
 
     func availableAudioSources() -> [AudioSourceOption] {
-        var options: [AudioSourceOption] = []
+        var options: [AudioSourceOption] = [.none]
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return options }
         let audioSession = AVAudioSession.sharedInstance()
 
         var seen = Set<String>()
@@ -982,18 +1178,24 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     var currentAudioPortUID: String? {
-        AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid ?? selectedAudioPortUID
+        guard captureLock.withLock({ audioInputAttached }) else { return nil }
+        return AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
     }
 
     func selectAudioSource(portUID: String?, completion: (@Sendable (Error?) -> Void)? = nil) {
-        if portUID == selectedAudioPortUID && portUID == currentAudioPortUID {
-            completion?(nil)
-            return
-        }
-
         captureQueue.async { [weak self] in
             guard let self else {
                 completion?(nil)
+                return
+            }
+            guard self.isConfigured else {
+                let error = NSError(domain: "OwLens", code: 9, userInfo: [NSLocalizedDescriptionKey: "Camera needs to be configured before switching audio sources"])
+                DispatchQueue.main.async { completion?(error) }
+                return
+            }
+            if portUID == self.selectedAudioPortUID && portUID == self.currentAudioPortUID,
+               (portUID != nil) == (self.audioInput != nil) {
+                DispatchQueue.main.async { completion?(nil) }
                 return
             }
 
@@ -1017,6 +1219,11 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                         return
                     }
 
+                    guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+                          let mic = AVCaptureDevice.default(for: .audio) else {
+                        throw NSError(domain: "OwLens", code: 6, userInfo: [NSLocalizedDescriptionKey: "Microphone access unavailable"])
+                    }
+                    let previousPort = audioSession.preferredInput
                     // Force the audio session's preferred input to the selected hardware port
                     try audioSession.setPreferredInput(port)
 
@@ -1028,15 +1235,34 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                     }
 
                     // Re-bind the capture session audio input so mediaserverd binds to the new route
-                    self.session.beginConfiguration()
-                    if let existing = self.audioInput {
-                        self.session.removeInput(existing)
-                        self.audioInput = nil
+                    let replacement: AVCaptureDeviceInput
+                    do {
+                        replacement = try AVCaptureDeviceInput(device: mic)
+                    } catch {
+                        try? audioSession.setPreferredInput(previousPort)
+                        throw error
                     }
-                    if let mic = AVCaptureDevice.default(for: .audio) {
-                        try self.attachAudioDevice(mic)
+                    let previousInput = self.audioInput
+                    self.session.beginConfiguration()
+                    if let previousInput { self.session.removeInput(previousInput) }
+                    if self.session.canAddInput(replacement) {
+                        self.session.addInput(replacement)
+                        self.audioInput = replacement
+                    } else {
+                        if let previousInput, self.session.canAddInput(previousInput) {
+                            self.session.addInput(previousInput)
+                            self.audioInput = previousInput
+                        } else {
+                            self.audioInput = nil
+                            self.selectedAudioPortUID = nil
+                        }
+                        self.session.commitConfiguration()
+                        self.captureLock.withLock { self.audioInputAttached = self.audioInput != nil }
+                        try? audioSession.setPreferredInput(previousPort)
+                        throw NSError(domain: "OwLens", code: 6, userInfo: [NSLocalizedDescriptionKey: "Cannot add mic input"])
                     }
                     self.session.commitConfiguration()
+                    self.captureLock.withLock { self.audioInputAttached = true }
 
                     self.selectedAudioPortUID = portUID
                     print("[CaptureController] Audio port switched to: \(port.portName) (\(port.portType.rawValue)) uid=\(port.uid), activeRoute=\(audioSession.currentRoute.inputs.first?.portName ?? "none")")
@@ -1051,6 +1277,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                         self.session.commitConfiguration()
                     }
                     self.selectedAudioPortUID = nil
+                    self.captureLock.withLock { self.audioInputAttached = false }
                     print("[CaptureController] Audio: Off")
                 }
 
@@ -1073,6 +1300,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         }
         session.addInput(input)
         self.audioInput = input
+        captureLock.withLock { audioInputAttached = true }
     }
 
     private static func preferredBayerFormat(from formats: [OSType]) -> OSType? {
@@ -1197,20 +1425,38 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     func startSession() {
         captureQueue.async { [weak self] in
             guard let self else { return }
-            self.session.startRunning()
+            guard self.isConfigured, self.device != nil, self.rawPixelFormat != 0 else { return }
+            self.wantsRunningSession = true
+            if !self.session.isRunning { self.session.startRunning() }
             self.startFrameTimer()
         }
     }
 
     func stopSession() {
-        captureTimer?.cancel()
-        captureTimer = nil
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            self.wantsRunningSession = false
+            self.captureTimer?.cancel()
+            self.captureTimer = nil
+            self.timerGeneration &+= 1
+            self.captureTickID &+= 1
+            self.invalidatePendingCaptures()
+            if self.session.isRunning { self.session.stopRunning() }
+        }
+    }
+
+    // Call on captureQueue after cancelling the timer, before changing the
+    // camera graph. Waiting for this lock lets a callback already processing
+    // finish; subsequent callbacks cannot touch the replacement lens's state.
+    private func invalidatePendingCaptures() {
+        photoProcessingLock.lock()
+        defer { photoProcessingLock.unlock() }
         captureLock.withLock {
             sensorActiveIDs.removeAll()
             activeCaptureIDs.removeAll()
-        }
-        captureQueue.async { [weak self] in
-            self?.session.stopRunning()
+            captureSessionIDs.removeAll()
+            shotStates.removeAll()
+            pendingSlotWakeTick = nil
         }
     }
 
@@ -1240,17 +1486,23 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 recordingRawFrames = 0
                 recordingCopyMilliseconds = 0
                 recordingMaxCopyMilliseconds = 0
+                recordingMetadataMilliseconds = 0
                 recordingExposureGaps = 0
+                firstRecordingExposure = .invalid
                 lastRecordingExposure = .invalid
                 recordingSessionCounter &+= 1
                 currentRecordingSessionID = recordingSessionCounter
             } else {
                 if currentRecordingSessionID > 0 {
                     let meanCopy = recordingCopyMilliseconds / Double(max(1, recordingRawFrames))
-                    print("[CaptureController] lens=\(device?.deviceType.rawValue ?? "unknown") RAW requests=\(recordingCaptureRequests) delivered=\(recordingRawFrames) sensorBusy=\(recordingSensorBusyTicks) ispBusy=\(recordingISPBusyTicks) recoveredTicks=\(recordingRecoveredTicks) exposureGaps=\(recordingExposureGaps) copyMsMean=\(meanCopy) copyMsMax=\(recordingMaxCopyMilliseconds)")
+                    let duration = CMTimeSubtract(lastRecordingExposure, firstRecordingExposure).seconds
+                    let deliveredFPS = duration.isFinite && duration > 0 ? Double(max(0, recordingRawFrames - 1)) / duration : 0
+                    let meanMetadata = recordingMetadataMilliseconds / Double(max(1, recordingRawFrames))
+                    print("[CaptureController] lens=\(device?.deviceType.rawValue ?? "unknown") RAW requests=\(recordingCaptureRequests) delivered=\(recordingRawFrames) actualFPS=\(deliveredFPS) sensorBusy=\(recordingSensorBusyTicks) ispBusy=\(recordingISPBusyTicks) recoveredTicks=\(recordingRecoveredTicks) exposureGaps=\(recordingExposureGaps) copyMsMean=\(meanCopy) copyMsMax=\(recordingMaxCopyMilliseconds) metadataMsMean=\(meanMetadata)")
                 }
+                // Stop tagging new requests. Already submitted captures retain
+                // their recording ID until delivery or explicit invalidation.
                 currentRecordingSessionID = 0
-                captureSessionIDs.removeAll()
             }
         }
     }
@@ -1259,14 +1511,33 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 
     private func startFrameTimer() {
         // Don't start if session isn't running (can happen during configuration changes)
-        guard session.isRunning else { return }
+        guard isConfigured, wantsRunningSession, session.isRunning, let camera = device, rawPixelFormat != 0 else { return }
         captureTimer?.cancel()
         captureTimer = nil
+        guard restoreRequestedExposure(on: camera) else { return }
         captureTickID &+= 1
+        timerGeneration &+= 1
+        let generation = timerGeneration
+        let slotDriven = usesLowLatencyPath(for: camera)
+        captureLock.withLock { pendingSlotWakeTick = nil }
+        nextUltraWideCaptureAt = .now()
         let timer = DispatchSource.makeTimerSource(queue: captureQueue)
-        timer.schedule(deadline: .now(), repeating: minFrameInterval, leeway: .nanoseconds(500_000))
+        if slotDriven {
+            timer.schedule(deadline: nextUltraWideCaptureAt, leeway: .nanoseconds(500_000))
+        } else {
+            timer.schedule(deadline: .now(), repeating: minFrameInterval, leeway: .nanoseconds(500_000))
+        }
         timer.setEventHandler { [weak self] in
-            guard let self else { return }
+            guard let self, self.timerGeneration == generation else { return }
+            if slotDriven {
+                let now = DispatchTime.now()
+                // A handler queued before a reschedule must not issue another
+                // request early. Keep a watchdog for missed delegate wakes.
+                let deadline = now < self.nextUltraWideCaptureAt
+                    ? self.nextUltraWideCaptureAt : now + self.minFrameInterval
+                self.captureTimer?.schedule(deadline: deadline, leeway: .nanoseconds(500_000))
+                guard now >= self.nextUltraWideCaptureAt else { return }
+            }
             self.captureTickID &+= 1
             self.captureOneRawFrame(tickID: self.captureTickID)
         }
@@ -1275,10 +1546,24 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         print("[CaptureController] Capture burst → \(targetFPS) fps (interval \(String(format: "%.3f", minFrameInterval))s)")
     }
 
-    private func captureOneRawFrame(tickID: UInt64, retryUntil: DispatchTime? = nil) {
+    private func captureOneRawFrame(tickID: UInt64, recoveringSlot: Bool = false) {
         if isReconfiguringAudio { return }
-        guard session.isRunning, !isReconfiguringSession, captureTimer != nil, tickID == captureTickID else { return }
-        if let retryUntil, DispatchTime.now() > retryUntil { return }
+        guard isConfigured, wantsRunningSession, session.isRunning, !isReconfiguringSession, captureTimer != nil,
+              tickID == captureTickID, let camera = device else { return }
+        let slotDriven = usesLowLatencyPath(for: camera)
+        if slotDriven && DispatchTime.now() < nextUltraWideCaptureAt { return }
+
+        // AVFoundation may reset its exposure mode when rebuilding a graph.
+        // Never submit auto-exposed frames into the manual RAW video pipeline.
+        if camera.exposureMode != .custom {
+            let now = CACurrentMediaTime()
+            if now - lastExposureRestoreAttempt >= 0.5 {
+                lastExposureRestoreAttempt = now
+                print("[CaptureController] Exposure mode changed unexpectedly; restoring manual ISO and shutter")
+                _ = restoreRequestedExposure(on: camera)
+            }
+            return
+        }
 
         if rawPixelFormat == 0 {
             if let first = Self.preferredBayerFormat(
@@ -1293,51 +1578,72 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             }
         }
 
-        // Unique settings object every shot (required). Type matches prepared array.
-        let settings = makeRAWPhotoSettings()
+        // Only captureQueue submits requests; delegates only release slots.
+        // Avoid constructing settings or reading device metadata when busy.
         let canCapture = captureLock.withLock {
             let sensorBusy = sensorActiveIDs.count >= maxSensorInFlight
             let ispBusy = activeCaptureIDs.count >= maxISPInFlight
             if sensorBusy || ispBusy {
-                if isRecordingMode && retryUntil == nil {
+                if isRecordingMode && !recoveringSlot {
                     if sensorBusy { recordingSensorBusyTicks += 1 }
                     if ispBusy { recordingISPBusyTicks += 1 }
                 }
+                if slotDriven { pendingSlotWakeTick = tickID }
                 return false
             }
+            pendingSlotWakeTick = nil
+            return true
+        }
+        guard canCapture else { return }
+
+        // Unique settings object every shot (required). Type matches prepared array.
+        let settings = makeRAWPhotoSettings()
+        let shot = ShotState(camera: camera, iso: camera.iso,
+                             exposureDuration: camera.exposureDuration.seconds,
+                             gains: camera.deviceWhiteBalanceGains)
+        captureLock.withLock {
             _ = activeCaptureIDs.insert(settings.uniqueID)
             _ = sensorActiveIDs.insert(settings.uniqueID)
+            shotStates[settings.uniqueID] = shot
             if isRecordingMode && currentRecordingSessionID > 0 {
                 captureSessionIDs[settings.uniqueID] = currentRecordingSessionID
                 recordingCaptureRequests += 1
-                if retryUntil != nil { recordingRecoveredTicks += 1 }
+                if recoveringSlot { recordingRecoveredTicks += 1 }
             }
-            return true
         }
-        guard canCapture else {
-            // Let a nearly finished readout release its slot before skipping
-            // a full 24fps interval. A retry expires within the same tick.
-            if retryUntil == nil && usesLowLatencyPath(for: device) {
-                let now = DispatchTime.now()
-                let deadline = now + .milliseconds(8)
-                captureQueue.asyncAfter(deadline: now + .milliseconds(4)) { [weak self] in
-                    self?.captureOneRawFrame(tickID: tickID, retryUntil: deadline)
-                }
-            }
-            return
+        if slotDriven {
+            // Resume as soon as a real slot becomes available, then pace the
+            // next submission from this one. Never issue a catch-up burst.
+            nextUltraWideCaptureAt = .now() + minFrameInterval
+            captureTimer?.schedule(deadline: nextUltraWideCaptureAt, leeway: .nanoseconds(500_000))
         }
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
     private func releaseSensorSlot(for uniqueID: Int64) {
-        captureLock.withLock {
-            _ = sensorActiveIDs.remove(uniqueID)
+        let wake: UInt64? = captureLock.withLock {
+            guard sensorActiveIDs.remove(uniqueID) != nil else { return nil }
+            let tick = pendingSlotWakeTick
+            pendingSlotWakeTick = nil
+            return tick
         }
+        wakeCaptureSlot(tickID: wake)
     }
 
     private func releaseISPSlot(for uniqueID: Int64) {
-        captureLock.withLock {
-            _ = activeCaptureIDs.remove(uniqueID)
+        let wake: UInt64? = captureLock.withLock {
+            guard activeCaptureIDs.remove(uniqueID) != nil else { return nil }
+            let tick = pendingSlotWakeTick
+            pendingSlotWakeTick = nil
+            return tick
+        }
+        wakeCaptureSlot(tickID: wake)
+    }
+
+    private func wakeCaptureSlot(tickID: UInt64?) {
+        guard let tickID else { return }
+        captureQueue.async { [weak self] in
+            self?.captureOneRawFrame(tickID: tickID, recoveringSlot: true)
         }
     }
 
@@ -1496,6 +1802,17 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 extension CaptureController: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, willCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
         AudioServicesDisposeSystemSoundID(1108)
+        // Snapshot as close to exposure as AVFoundation permits. A later RAW
+        // processing callback may arrive several frames after auto controls change.
+        let id = resolvedSettings.uniqueID
+        guard var state = captureLock.withLock({ shotStates[id] }) else { return }
+        state.iso = state.camera.iso
+        state.exposureDuration = state.camera.exposureDuration.seconds
+        state.gains = state.camera.deviceWhiteBalanceGains
+        let snapshot = state
+        captureLock.withLock {
+            if shotStates[id] != nil { shotStates[id] = snapshot }
+        }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
@@ -1514,14 +1831,19 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         releaseISPSlot(for: resolvedSettings.uniqueID)
         captureLock.withLock {
             _ = captureSessionIDs.removeValue(forKey: resolvedSettings.uniqueID)
+            _ = shotStates.removeValue(forKey: resolvedSettings.uniqueID)
         }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        photoProcessingLock.lock()
+        defer { photoProcessingLock.unlock() }
         let requestID = photo.resolvedSettings.uniqueID
-        guard captureLock.withLock({ activeCaptureIDs.contains(requestID) }) else { return }
-        let camera = device
-        let lensID = camera?.uniqueID ?? ""
+        guard let shot = captureLock.withLock({
+            activeCaptureIDs.contains(requestID) ? shotStates[requestID] : nil
+        }) else { return }
+        let camera = shot.camera
+        let lensID = camera.uniqueID
         defer {
             releaseISPSlot(for: photo.resolvedSettings.uniqueID)
         }
@@ -1544,6 +1866,11 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         }
 
         let copyMilliseconds = (CACurrentMediaTime() - copyStart) * 1000
+        let metadataStart = CACurrentMediaTime()
+        // Bridge the AVFoundation metadata dictionary once per frame, then
+        // share it across the calibration and exposure readers.
+        let metadata = photo.metadata
+        let dngMetadata = metadata["{DNG}"] as? [String: Any]
 
         let bufferFormat = CVPixelBufferGetPixelFormatType(owned)
         // Priority: device-model override → cached pattern → DNG metadata → OSType FourCC → session default → RGGB
@@ -1552,7 +1879,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
             cfa = override
         } else if let cached = cachedCFAPattern {
             cfa = cached
-        } else if let metaCFA = extractCFAPattern(from: photo) {
+        } else if let metaCFA = extractCFAPattern(from: metadata) {
             cfa = metaCFA
             cachedCFAPattern = metaCFA
         } else if let fromFourCC = (AVCapturePhotoOutput.isBayerRAWPixelFormat(bufferFormat) ? Self.cfaPatternOptional(forBayerFormat: bufferFormat) : nil) {
@@ -1562,13 +1889,18 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
             cfa = formatCFAPattern
             cachedCFAPattern = formatCFAPattern
         }
-        let currentISO = device?.iso ?? 0
+        let exif = metadata["{Exif}"] as? [String: Any]
+        let metadataISO = Self.floatFromMetadata(exif?["ISOSpeedRatings"]) ??
+            Self.floatFromMetadata(exif?["PhotographicSensitivity"])
+        let currentISO = metadataISO.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? shot.iso
+        let metadataExposure = Self.floatFromMetadata(exif?["ExposureTime"])
+        let exposureDuration = metadataExposure.flatMap { $0.isFinite && $0 > 0 ? Double($0) : nil } ?? shot.exposureDuration
         let levels: (Float, Float)
         
         if let cb = cachedBlackLevel, let cw = cachedWhiteLevel, let ci = cachedISO, abs(ci - currentISO) < 1.0 {
             levels = (cb, cw)
         } else {
-            levels = extractBlackWhiteLevels(from: photo, pixelFormat: rawPixelFormat)
+            levels = extractBlackWhiteLevels(from: metadata, pixelFormat: bufferFormat)
             cachedBlackLevel = levels.0
             cachedWhiteLevel = levels.1
             cachedISO = currentISO
@@ -1576,7 +1908,6 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         
         let black = levels.0
         let white = levels.1
-        let dngMetadata = photo.metadata["{DNG}"] as? [String: Any]
         let baselineExposure = Self.floatFromMetadata(dngMetadata?["BaselineExposure"]) ?? 0
         let baselineOffset = Self.floatFromMetadata(dngMetadata?["BaselineExposureOffset"]) ?? 0
         let exposureStops = baselineExposure + baselineOffset
@@ -1587,61 +1918,57 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         let rawH = CVPixelBufferGetHeight(owned)
         let activeGainMap = extractGainMapIfNeeded(
             from: photo,
+            dngMetadata: dngMetadata,
             lensID: lensID,
             cfaPattern: cfa,
             rawWidth: rawW,
             rawHeight: rawH
         )
 
-        let activeGains = device?.deviceWhiteBalanceGains
-        let smoothedKelvin: Float?
-        let smoothedTint: Float?
-        if let dev = device, let gains = activeGains {
-            let clampedGains = Self.clampWhiteBalanceGains(gains, for: dev)
-            if let lastG = lastWBGains,
-               abs(lastG.redGain - clampedGains.redGain) < 0.005,
-               abs(lastG.greenGain - clampedGains.greenGain) < 0.005,
-               abs(lastG.blueGain - clampedGains.blueGain) < 0.005,
-               let cachedK = cachedKelvin,
-               let cachedT = cachedTint {
-                smoothedKelvin = cachedK
-                smoothedTint = cachedT
-            } else {
-                lastWBGains = clampedGains
-                let tempAndTint = dev.temperatureAndTintValues(for: clampedGains)
-                let kelvin = tempAndTint.temperature
-                let tint = tempAndTint.tint
-                let prevK = cachedKelvin ?? kelvin
-                let prevT = cachedTint ?? tint
-                // Exponential smoothing over consecutive frames eliminates discrete stepped matrix jumps
-                let smoothedK = prevK * 0.85 + kelvin * 0.15
-                let smoothedT = prevT * 0.85 + tint * 0.15
-                cachedKelvin = smoothedK
-                cachedTint = smoothedT
-                smoothedKelvin = smoothedK
-                smoothedTint = smoothedT
-            }
-        } else {
-            smoothedKelvin = cachedKelvin
-            smoothedTint = cachedTint
+        let activeGains = Self.clampWhiteBalanceGains(shot.gains, for: camera)
+        if lastWBGains.map({
+            abs($0.redGain - activeGains.redGain) >= 0.005 ||
+            abs($0.greenGain - activeGains.greenGain) >= 0.005 ||
+            abs($0.blueGain - activeGains.blueGain) >= 0.005
+        }) ?? true {
+            let values = camera.temperatureAndTintValues(for: activeGains)
+            lastWBGains = activeGains
+            targetKelvin = values.temperature
+            targetTint = values.tint
         }
+        // Keep converging to the target even after the gains stop changing.
+        if let targetKelvin, let targetTint {
+            cachedKelvin = (cachedKelvin ?? targetKelvin) * 0.85 + targetKelvin * 0.15
+            cachedTint = (cachedTint ?? targetTint) * 0.85 + targetTint * 0.15
+        }
+        let smoothedKelvin = cachedKelvin
+        let smoothedTint = cachedTint
 
-        let colorMatrices = extractColorMatrices(from: photo, kelvin: smoothedKelvin)
+        let colorMatrices = extractColorMatrices(dngMetadata: dngMetadata, kelvin: smoothedKelvin)
         if colorMatrices.bt2020 != nil {
             cachedColorMatrices = colorMatrices
         }
 
+        let metadataMilliseconds = (CACurrentMediaTime() - metadataStart) * 1000
         let shotSessionID: UInt64 = captureLock.withLock {
             let id = captureSessionIDs.removeValue(forKey: requestID) ?? 0
             if id > 0 && id == currentRecordingSessionID {
                 recordingRawFrames += 1
                 recordingCopyMilliseconds += copyMilliseconds
                 recordingMaxCopyMilliseconds = max(recordingMaxCopyMilliseconds, copyMilliseconds)
+                recordingMetadataMilliseconds += metadataMilliseconds
                 if lastRecordingExposure.isNumeric, photo.timestamp.isNumeric,
                    CMTimeSubtract(photo.timestamp, lastRecordingExposure).seconds > 1.5 * minFrameInterval {
                     recordingExposureGaps += 1
                 }
-                if photo.timestamp.isNumeric { lastRecordingExposure = photo.timestamp }
+                if photo.timestamp.isNumeric {
+                    if !firstRecordingExposure.isNumeric || CMTimeCompare(photo.timestamp, firstRecordingExposure) < 0 {
+                        firstRecordingExposure = photo.timestamp
+                    }
+                    if !lastRecordingExposure.isNumeric || CMTimeCompare(photo.timestamp, lastRecordingExposure) > 0 {
+                        lastRecordingExposure = photo.timestamp
+                    }
+                }
             }
             return id
         }
@@ -1658,12 +1985,13 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
             gainMap: activeGainMap,
             iso: currentISO,
             baselineExposureStops: baselineExposureStops,
-            exposureDurationSeconds: device?.exposureDuration.seconds ?? 0,
+            exposureDurationSeconds: exposureDuration,
             colorMatrix: colorMatrices.bt2020 ?? cachedColorMatrices?.bt2020,
             sgamutMatrix: colorMatrices.sgamut ?? cachedColorMatrices?.sgamut,
             appleWideGamutMatrix: colorMatrices.appleWideGamut ?? cachedColorMatrices?.appleWideGamut,
             timestamp: photo.timestamp,
             recordingSessionID: shotSessionID,
+            lensID: lensID,
             kelvin: smoothedKelvin,
             tint: smoothedTint,
             isLowLatencyUltraWide: usesLowLatencyPath(for: camera)
@@ -1672,7 +2000,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         onRawFrameData?(frameData)
     }
 
-    private func extractColorMatrices(from photo: AVCapturePhoto, kelvin: Float? = nil) -> (bt2020: simd_float3x3?, sgamut: simd_float3x3?, appleWideGamut: simd_float3x3?) {
+    private func extractColorMatrices(dngMetadata: [String: Any]?, kelvin: Float? = nil) -> (bt2020: simd_float3x3?, sgamut: simd_float3x3?, appleWideGamut: simd_float3x3?) {
         if let k = kelvin, let lastK = lastComputedMatrixKelvin, abs(k - lastK) < 25, let cached = cachedColorMatrices {
             return cached
         }
@@ -1729,7 +2057,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
             fm2Vals = c2
             dngDict = nil
         } else {
-            dngDict = photo.metadata["{DNG}"] as? [String: Any]
+            dngDict = dngMetadata
             if let dng = dngDict {
                 if cachedFM1 == nil {
                     let fm1Raw = dng["ForwardMatrix1"] as? [Any]
@@ -1784,7 +2112,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         // ColorMatrix maps XYZ D65 to raw (un-white-balanced) camera native RGB.
         // To apply to white-balanced camera RGB, we must invert ColorMatrix and multiply
         // by the inverse of the sensor's native D65 white-balance gains D^-1.
-        let dng = dngDict ?? (photo.metadata["{DNG}"] as? [String: Any])
+        let dng = dngDict ?? dngMetadata
         let cmRaw = (dng?["ColorMatrix2"] as? [Any]) ?? (dng?["ColorMatrix1"] as? [Any])
         if let cm = cmRaw, let cmVals = Self.parseMatrixFloats(cm), cmVals.count == 9 {
             let cmMatrix = simd_float3x3(
@@ -1834,7 +2162,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         return AVCaptureDevice.WhiteBalanceGains(redGain: r, greenGain: g, blueGain: b)
     }
 
-    private func extractBlackWhiteLevels(from photo: AVCapturePhoto, pixelFormat: OSType) -> (Float, Float) {
+    private func extractBlackWhiteLevels(from metadata: [String: Any], pixelFormat: OSType) -> (Float, Float) {
         let fullScale: Float = 65535.0
         var blackRaw: Float = 0
         
@@ -1848,7 +2176,6 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
             // But realistically, if DNG metadata exists, it overrides this anyway.
         }
 
-        let metadata = photo.metadata
         if let dng = metadata["{DNG}"] as? [String: Any] {
             if let bl = Self.floatFromMetadata(dng["BlackLevel"]) {
                 blackRaw = bl
@@ -1905,8 +2232,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         }
     }
 
-    private func extractCFAPattern(from photo: AVCapturePhoto) -> Int32? {
-        let metadata = photo.metadata
+    private func extractCFAPattern(from metadata: [String: Any]) -> Int32? {
         let cfaArray: [Int]? = {
             if let dng = metadata["{DNG}"] as? [String: Any] { return Self.intArray(from: dng["CFAPattern"]) }
             if let tiff = metadata["{TIFF}"] as? [String: Any] { return Self.intArray(from: tiff["CFAPattern"]) }

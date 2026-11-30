@@ -2,56 +2,49 @@
 
 <img src="owlens-logo.png" width="128" height="128" alt="OwLens Logo" />
 
-🦉 **OwLens** is a professional-grade iOS cinema camera app designed for filmmakers and creators who demand uncompromising image fidelity and true control over video capture. It bypasses Apple's standard image signal processor (ISP), capturing uncompressed 14-bit RAW Bayer sensor data at full sensor resolution ($4032 \times 3024$, 12.2 MP) and encoding it directly into 10-bit HEVC Log in real time.
+🦉 **OwLens** is a native iOS cinema camera that captures Bayer RAW still frames and processes them on the GPU into grading-friendly 10-bit Log video, with manual camera controls.
 
----
+## What's new in v2.2.0
 
-## Key Highlights & Architecture
+- Native Liquid Glass controls on iOS 26 and later, with a material fallback on older iOS versions.
+- A circular, logo-only Lock Screen widget for launching OwLens.
+- Improved 0.5× capture scheduling on iPhone 12 Pro, efficient preview processing even with zebras enabled, and matching recording buffer preallocation.
+- Improved audio sample-boundary handling, timestamp-based video timing, and safer recording recovery.
+- Persistent manual ISO and shutter, improved edge-highlight zebras, and more robust camera-session recovery.
 
-- **True 14-Bit Bayer RAW Capture:** Bypasses Apple's ISP noise reduction, computational edge sharpening, and adaptive tone mapping. Preserves 100% of native sensor photons directly from camera hardware.
-- **Zero Decimation / Full Megapixels:** Full $4032 \times 3024$ native Bayer data is maintained throughout capture and debayering without spatial pixel binning or CFA decimation for 4K video recording.
-- **Ultra-Fast Metal Compute Pipeline:**
-  - **Fused Compute Kernel:** Bayer demosaicing, optical lens shading correction ($\cos^4\theta$), white balance gains, sensor-to-gamut color correction matrices, and Log OETF encoding are evaluated in a single GPU pass, slashing memory bandwidth by over 130 MB per 4K frame.
-  - **Linear Demosaic Factoring:** Malvar-He-Cutler directional demosaicing operates directly on sensor digital numbers (DN) with a single normalization step, eliminating over 300 million arithmetic instructions per frame.
-  - **Hardware Bilinear Resampling:** Replaced heavy multi-tap sinc convolutions with single-pass GPU Texture Mapping Unit (TMU) filtering, reducing resample latency from ~24 ms to ~1.5 ms.
-  - **Direct 10-Bit YCbCr 4:2:0 Encoding:** Converts linear/log RGB directly to ITU-R BT.2020 10-bit Video Range (`kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange`) with hardware-accelerated single-cycle FMA quantization.
-- **Cinema Log Color Science:**
-  - **Apple Log 2 & Sony S-Log3:** Standards-compliant implementation of published Apple Log 2 and Sony S-Log3 (S-Gamut3.Cine) opto-electronic transfer functions.
-  - **Smooth $C^1$-Continuous Highlight Shoulder:** Hermite cubic highlight roll-off with terminal slope $s_1 = 0.0$ and pure norm-preserving chromaticity scaling, eliminating clipping cliffs, posterization rings, and noise-induced temporal saturation shimmer.
-  - **Calibrated Physical $\cos^4\theta$ Lens Shading Correction:** Dynamic concentric radial optical model counteracting lens vignetting across Ultra-Wide, Wide, and Telephoto lenses.
-- **Rock-Solid Constant Frame Rate (CFR):** Strict 24.000 fps timeline synchronization with pre-warmed buffer pools and sub-millisecond audio sync.
-- **Embedded Gyroscope & Gyroflow Motion Logging:** Dual-mode motion logging with embedded Google CAMM metadata track and automatic `.gcsv` sidecar file generation in the iOS Files app (`OwLens Gyro`), ready for instant zero-sync stabilization in Gyroflow and DaVinci Resolve.
-- **Dual Viewfinder Monitoring:**
-  - **Real-Time Rec.709 Preview (709):** One-touch toggle between unadulterated Log monitoring and a calibrated Rec.709 display LUT, with high-frequency focus peaking and diagonal clipping zebras.
-- **Professional Cinematography Tools:** Real-time 6-axis gyroscope horizon level, framing grids, and live RGB histogram & waveform scopes.
-- **Comprehensive Audio Monitoring:** Real-time level meters with automatic detection for built-in, USB, Bluetooth, and 3.5mm external microphones.
+## Capture and processing
 
----
+- Bayer RAW acquisition through AVFoundation, with Metal demosaicing, factory DNG lens-shading correction when available, white balance, color matrices and Log transfer functions.
+- 10-bit HEVC 4:2:0 output; ProRes 422 / 422 HQ where hardware and recording format support it.
+- 24 fps constant-frame-rate output, anchored to capture timestamps. Missing real frames are held to maintain timing; actual unique-frame rate depends on the lens, device and thermal conditions.
+- Apple Log 2 and S-Log3 transfer functions, with a Rec.709 monitoring transform that does not alter the recorded Log image.
+- Manual ISO and shutter angle, focus and white balance controls, exposure presets, zebras, focus peaking, grids, horizon level, histogram and waveform.
+- Embedded CAMM motion metadata and companion GCSV files for stabilization workflows. Keep the original MOV and sidecar for best compatibility.
+- Photos and Files destinations, storage budgeting, and recovery of unfinished recordings.
 
 ## Framing & Recording Modes
 
-| Mode | Capture Resolution | Aspect Ratio | Max Bitrate | Description |
-| :--- | :---: | :---: | :---: | :--- |
-| **Open Gate 4:3** | $2016 \times 1512$ | 4:3 | 150 Mbps | Native 1:1 sensor-binned vertical capture with maximum reframing flexibility |
-| **1080p Full HD** | $1920 \times 1080$ | 16:9 | 150 Mbps | Standard broadcast HD delivery with native 10-bit Log |
+| Mode | Output resolution | Aspect ratio | HEVC bitrate |
+| :--- | :---: | :---: | :---: |
+| Open Gate | 2016 × 1512 | 4:3 | 50–150 Mbps |
+| Full HD | 1920 × 1080 | 16:9 | 50–150 Mbps |
 
----
+The pipeline may use Bayer binning where the selected output resolution can be preserved. Open Gate uses HEVC; ProRes availability is device-dependent.
 
 ## Color Grading in DaVinci Resolve
 
-OwLens video files contain standard NCLC color primaries, matrix, and transfer function metadata, making them effortless to grade in DaVinci Resolve using Color Space Transform (CST) nodes:
+Set the input color space and gamma explicitly if automatic recognition is unavailable.
 
-### Apple Log 2
-- **Input Color Space:** `Rec.2020`
-- **Input Gamma:** `Apple Log`
-- **Output Color Space:** `Rec.709` (or timeline working color space)
-- **Output Gamma:** `Rec.709` / `Gamma 2.4`
+| OwLens profile | Input color space | Input gamma |
+| :--- | :--- | :--- |
+| Apple Log 2 | Apple Wide Gamut | Apple Log 2 |
+| S-Log3 | Rec.2020 | Sony S-Log3 |
 
-### Sony S-Log3
-- **Input Color Space:** `Sony S-Gamut3.Cine`
-- **Input Gamma:** `Sony S-Log3`
-- **Output Color Space:** `Rec.709` (or timeline working color space)
-- **Output Gamma:** `Rec.709` / `Gamma 2.4`
+Choose your timeline working space or Rec.709 / Gamma 2.4 for delivery. S-Log3 in OwLens uses BT.2020 primaries, not Sony S-Gamut3.Cine. Apple Log 2 metadata is attached on supported OS versions; recognition in third-party editors is not guaranteed.
+
+## Performance and compatibility
+
+OwLens requires a physical device with Bayer RAW still capture support. The RAW still API does not guarantee 24 unique frames per second, particularly on older devices or the ultra-wide lens. The encoded timeline remains 24 fps; repeated frames are not new sensor exposures. This release improves scheduling and processing, but sustained throughput, audio synchronization, and Gyroflow compatibility require physical-device validation.
 
 ---
 
@@ -59,7 +52,7 @@ OwLens video files contain standard NCLC color primaries, matrix, and transfer f
 
 ### Method 1: Sideloading with Sideloadly (Recommended for Mac & Windows — No Xcode Required!)
 
-This is the easiest way to install OwLens on your iPhone or iPad without needing Xcode or a paid developer account.
+The release IPA is unsigned and must be re-signed for your device. Widget installation depends on the sideloading tool supporting app extensions; Xcode is recommended if the widget is omitted.
 
 1. **Download `OwLens.ipa`:**
    - Grab the latest `OwLens.ipa` from the [Releases](https://github.com/jeetdoesthings/OwLens/releases) page.
@@ -87,7 +80,7 @@ This is the easiest way to install OwLens on your iPhone or iPad without needing
 ### Method 2: Build from Source via Xcode (macOS)
 
 #### Requirements
-- Mac running macOS Sonoma or later with Xcode 15+
+- Mac with Xcode 26 or later (for the native Liquid Glass SDK)
 - Physical iPhone running iOS 17.0+ (RAW capture requires physical camera hardware)
 - Apple Developer Account (free personal account works for device provisioning)
 
@@ -105,7 +98,7 @@ This is the easiest way to install OwLens on your iPhone or iPad without needing
    ```
 
 3. **Configure code signing:**
-   - In Xcode, select the **OwLens** target.
+   - In Xcode, select both the **OwLens** and **OwLensWidget** targets.
    - Under **Signing & Capabilities**, check **Automatically manage signing** and select your **Team** (Apple ID).
 
 4. **Build and install on device:**

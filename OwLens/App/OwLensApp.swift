@@ -8,13 +8,22 @@ import Combine
 struct OwLensApp: App {
     var body: some Scene {
         WindowGroup {
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+                Color.black
+            } else {
+                RootView()
+            }
+            #else
             RootView()
+            #endif
         }
     }
 }
 
 /// Root container managing camera lifecycle, overlays, gestures, and permissions.
 struct RootView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var viewModel = CameraViewModel()
     @State private var permissionDenied = false
     @State private var showSilentModeWarning = false
@@ -103,15 +112,8 @@ struct RootView: View {
 
                         let interfaceOrientation = viewModel.viewfinderOrientation
 
-                        let rawX = interfaceOrientation == .landscapeLeft ? (1.0 - nx) : nx
-                        let rawY = interfaceOrientation == .landscapeLeft ? (1.0 - ny) : ny
-                        let z = max(1.0, viewModel.zoomFactor)
-                        let sensorX = 0.5 + (rawX - 0.5) / z
-                        let sensorY = 0.5 + (rawY - 0.5) / z
-                        let clampedPoint = CGPoint(
-                            x: max(0.0, min(1.0, sensorX)),
-                            y: max(0.0, min(1.0, sensorY))
-                        )
+                        let clampedPoint = viewModel.sensorFocusPoint(
+                            normalized: CGPoint(x: nx, y: ny), orientation: interfaceOrientation)
 
                         Haptics.impact(.medium)
                         viewModel.setFocusPoint(clampedPoint, lock: true)
@@ -145,6 +147,35 @@ struct RootView: View {
                     .ignoresSafeArea()
             } else if viewModel.metalPipeline == nil {
                 metalUnavailableView
+            } else if let error = viewModel.cameraFailureMessage ?? viewModel.errorMessage {
+                VStack(spacing: 16) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.largeTitle)
+                        .foregroundColor(OwLensTheme.amberWarning)
+                    Text("Camera unavailable")
+                        .font(.appFont(.semiBold, size: 20))
+                        .foregroundColor(.white)
+                    Text(error)
+                        .font(.appFont(.regular, size: 13))
+                        .foregroundColor(OwLensTheme.textSecondary)
+                        .multilineTextAlignment(.center)
+                    if let saveError = viewModel.errorMessage, saveError != error {
+                        Text(saveError)
+                            .font(.appFont(.regular, size: 12))
+                            .foregroundColor(OwLensTheme.textSecondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    Button(viewModel.isSaving ? "Saving…" : "Retry") { requestCameraPermission() }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 9)
+                        .glassPill()
+                        .buttonStyle(.plain)
+                        .disabled(viewModel.isSaving)
+                }
+                .padding(32)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black)
             } else {
                 // Background loading placeholder
                 Color.black.ignoresSafeArea()
@@ -181,6 +212,13 @@ struct RootView: View {
                 .zIndex(5)
             }
         }
+        .transaction { transaction in
+            if reduceMotion {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+        }
+        .preferredColorScheme(.dark)
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
         .onAppear {
@@ -200,6 +238,9 @@ struct RootView: View {
         }
         .onDisappear {
             viewModel.teardownCamera()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            if permissionDenied { requestCameraPermission() }
         }
     }
 
@@ -289,10 +330,10 @@ struct RootView: View {
             } label: {
                 Text("Open Settings")
                     .font(.appFont(.semiBold, size: 13))
-                    .foregroundColor(.black)
+                    .foregroundColor(.white)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 9)
-                    .background(Capsule().fill(Color.white))
+                    .glassPill()
             }
             .buttonStyle(.plain)
             .padding(.top, 4)

@@ -25,9 +25,11 @@ struct ScopeData: Equatable {
         height: Int,
         histogramBins: Int = 64,
         waveformColumns: Int = 64,
-        waveformRows: Int = 48
+        waveformRows: Int = 48,
+        curve: LogCurveType = .sLog3Approx
     ) -> ScopeData {
-        guard width > 0, height > 0, count >= width * height * 4 else {
+        guard width > 0, height > 0, histogramBins > 0, waveformColumns > 0, waveformRows > 0,
+              width <= count / 4 / height else {
             return .empty
         }
 
@@ -37,9 +39,13 @@ struct ScopeData: Equatable {
         var waveform = [Float](repeating: 0, count: waveformColumns * waveformRows)
 
         let maxHistBin = histogramBins - 1
-        let histScale = Float(maxHistBin)
+        let histScale = Float(histogramBins)
         let maxWaveRow = waveformRows - 1
-        let waveScale = Float(maxWaveRow)
+        let waveScale = Float(waveformRows)
+        // Match the luma coefficients of the recording container. Apple Log 2
+        // also uses BT.2020 nonconstant-luminance Y'CbCr coefficients.
+        let weights: (Float, Float, Float) = curve == .linear
+            ? (0.2126, 0.7152, 0.0722) : (0.2627, 0.6780, 0.0593)
 
         // Precompute column mapping: O(W) with zero heap allocations via stack/temporary buffer
         return withUnsafeTemporaryAllocation(of: Int.self, capacity: width) { colMap in
@@ -55,10 +61,11 @@ struct ScopeData: Equatable {
                     let b16 = Float16(bitPattern: base[idx + 2])
                     idx += 4
 
+                    guard r16.isFinite, g16.isFinite, b16.isFinite else { continue }
                     let r = min(1.0, max(0.0, Float(r16)))
                     let g = min(1.0, max(0.0, Float(g16)))
                     let b = min(1.0, max(0.0, Float(b16)))
-                    let luma = min(1.0, max(0.0, 0.2627 * r + 0.6780 * g + 0.0593 * b))
+                    let luma = min(1.0, max(0.0, weights.0 * r + weights.1 * g + weights.2 * b))
 
                     let rBin = min(maxHistBin, Int(r * histScale))
                     let gBin = min(maxHistBin, Int(g * histScale))
@@ -95,7 +102,8 @@ struct ScopeData: Equatable {
         height: Int,
         histogramBins: Int = 64,
         waveformColumns: Int = 64,
-        waveformRows: Int = 48
+        waveformRows: Int = 48,
+        curve: LogCurveType = .sLog3Approx
     ) -> ScopeData {
         pixels.withUnsafeBufferPointer { ptr in
             guard let base = ptr.baseAddress else { return .empty }
@@ -106,7 +114,8 @@ struct ScopeData: Equatable {
                 height: height,
                 histogramBins: histogramBins,
                 waveformColumns: waveformColumns,
-                waveformRows: waveformRows
+                waveformRows: waveformRows,
+                curve: curve
             )
         }
     }

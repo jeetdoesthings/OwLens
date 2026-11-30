@@ -14,9 +14,22 @@ final class RawFrameBuffer {
     private var count = 0
     private let lock = OSAllocatedUnfairLock()
     private var _droppedCount: Int = 0
+    private var recordingDrops: [UInt64: Int] = [:]
 
     var droppedCount: Int {
         lock.withLock { _droppedCount }
+    }
+
+    func droppedCount(forRecordingSessionID id: UInt64) -> Int {
+        lock.withLock { recordingDrops[id, default: 0] }
+    }
+
+    // Called only while lock is held, before removing the frame.
+    private func countDrop(at index: Int) {
+        _droppedCount += 1
+        if let id = buffer[index]?.recordingSessionID, id != 0 {
+            recordingDrops[id, default: 0] += 1
+        }
     }
 
     init(capacity: Int = 3) {
@@ -29,10 +42,10 @@ final class RawFrameBuffer {
         lock.withLock {
             if count == capacity {
                 // Drop oldest
+                countDrop(at: readIndex)
                 buffer[readIndex] = nil
                 readIndex = (readIndex + 1) % capacity
                 count -= 1
-                _droppedCount += 1
             }
 
             buffer[writeIndex] = frame
@@ -62,7 +75,9 @@ final class RawFrameBuffer {
             let dropped = count - 1
             if dropped > 0 {
                 for i in 0..<dropped {
-                    buffer[(readIndex + i) % capacity] = nil
+                    let index = (readIndex + i) % capacity
+                    countDrop(at: index)
+                    buffer[index] = nil
                 }
                 readIndex = (readIndex + dropped) % capacity
                 count -= dropped
@@ -91,6 +106,7 @@ final class RawFrameBuffer {
             readIndex = 0
             count = 0
             _droppedCount = 0
+            recordingDrops.removeAll(keepingCapacity: true)
         }
     }
 }

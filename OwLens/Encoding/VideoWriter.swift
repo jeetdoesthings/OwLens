@@ -28,12 +28,15 @@ final class VideoWriter: @unchecked Sendable {
     private var captureClock: CMClock?
     private var sessionStartTime: CMTime = .invalid
     private var lastVideoPTS: CMTime = .invalid
-    private var lastAudioPTS: CMTime = .invalid
+    private var lastAudioEndPTS: CMTime = .invalid
     private var hasStartedSession = false
     private var hasStartedWriterTimeline = false
     private var lastPixelBuffer: CVPixelBuffer?
     private var pendingAudioBuffers: [CMSampleBuffer] = []
-    private let maxPendingAudioBuffers = 50
+    // Cover the same recoverable interruption window as the video timeline,
+    // even when the input delivers very short PCM packets.
+    private let maxPendingAudioBuffers = 1024
+    private let maxPendingAudioSeconds = 3.0
     private var prerollAudioBuffers: [CMSampleBuffer] = []
     private let maxPrerollAudioBuffers = 256
     private var curveType: LogCurveType = .sLog3Approx
@@ -44,9 +47,13 @@ final class VideoWriter: @unchecked Sendable {
     private let lock = NSLock()
 
     var onLowDiskSpace: (@Sendable () -> Void)?
+    var onWriterFailure: (@Sendable (String) -> Void)?
+    private var didReportWriterFailure = false
     var isRecording = false
     private(set) var droppedFrames: Int = 0
     private var backpressureEvents = 0
+    private var audioDrops = 0
+    private let maxRecoverableGapSlots: Int64 = 48
 
     /// Whether the writer is ready to accept a new frame without backpressure dropping.
     /// Check before queuing BGRA conversion + append.
@@ -54,6 +61,12 @@ final class VideoWriter: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return isRecording && (videoInput?.isReadyForMoreMediaData ?? false)
+    }
+
+    var recordedDuration: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return hasStartedSession ? Double(frameCount) / targetFPS : 0
     }
 
     func start(
@@ -69,7 +82,9 @@ final class VideoWriter: @unchecked Sendable {
     ) throws {
         lock.lock()
         defer { lock.unlock() }
-        try? FileManager.default.removeItem(at: outputURL)
+        guard !FileManager.default.fileExists(atPath: outputURL.path) else {
+            throw NSError(domain: "OwLens", code: 104, userInfo: [NSLocalizedDescriptionKey: "Recording file already exists"])
+        }
 
         let fps = targetFPS
         let allowFrameReordering = DeviceCapabilities.chipTier(
@@ -117,7 +132,7 @@ final class VideoWriter: @unchecked Sendable {
         case .linear:
             videoSettings[AVVideoColorPropertiesKey] = [
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
-                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_Linear,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
             ]
         case .appleLog2, .sLog3Approx:
@@ -190,7 +205,7 @@ final class VideoWriter: @unchecked Sendable {
             if curveType == .linear {
                 fallbackSettings[AVVideoColorPropertiesKey] = [
                     AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
-                    AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                    AVVideoTransferFunctionKey: AVVideoTransferFunction_Linear,
                     AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
                 ]
             }
@@ -228,14 +243,15 @@ final class VideoWriter: @unchecked Sendable {
             ]
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
             input.expectsMediaDataInRealTime = true
-            if writer.canAdd(input) {
-                writer.add(input)
-                aInput = input
+            guard writer.canAdd(input) else {
+                throw NSError(domain: "OwLens", code: 105, userInfo: [NSLocalizedDescriptionKey: "Cannot configure the requested audio track"])
             }
+            writer.add(input)
+            aInput = input
         }
 
         // Gyroflow motion logging & embedded CAMM metadata track
-        gyroRecorder.start(orientation: orientation, fps: fps)
+        self.metadataFormatDesc = nil
         var formatDesc: CMFormatDescription?
         let spec: [String: Any] = [
             kCMMetadataFormatDescriptionMetadataSpecificationKey_Identifier as String: "mdta/com.google.camm",
@@ -263,6 +279,7 @@ final class VideoWriter: @unchecked Sendable {
         guard writer.startWriting() else {
             throw writer.error ?? NSError(domain: "RawLogCam", code: 11, userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter failed to start"])
         }
+        gyroRecorder.start(orientation: orientation, fps: fps)
 
         self.assetWriter = writer
         self.activeCodec = resolvedCodec
@@ -276,9 +293,10 @@ final class VideoWriter: @unchecked Sendable {
         self.lastWrittenSlot = -1
         self.droppedFrames = 0
         self.backpressureEvents = 0
+        self.audioDrops = 0
         self.sessionStartTime = .invalid
         self.lastVideoPTS = .invalid
-        self.lastAudioPTS = .invalid
+        self.lastAudioEndPTS = .invalid
         self.hasStartedSession = false
         self.hasStartedWriterTimeline = false
         self.lastPixelBuffer = nil
@@ -286,9 +304,71 @@ final class VideoWriter: @unchecked Sendable {
         self.pendingAudioBuffers.removeAll()
         self.lastDiskCheckTime = 0
         self.cachedHasSpace = true
+        self.didReportWriterFailure = false
         self.isRecording = true
 
         print("[VideoWriter] CFR \(Int(fps))fps \(width)x\(height) codec=\(resolvedCodec.displayName) bitrate=\(bitrate) orientation=\(orientation.rawValue)")
+    }
+
+    private func reportFailureLocked() {
+        guard !didReportWriterFailure, let writer = assetWriter,
+              writer.status == .failed || writer.status == .cancelled else { return }
+        didReportWriterFailure = true
+        onWriterFailure?(writer.error?.localizedDescription ?? "Video encoder stopped unexpectedly")
+    }
+
+    private func reportCaptureStallLocked() {
+        guard !didReportWriterFailure else { return }
+        didReportWriterFailure = true
+        onWriterFailure?("Capture stalled for more than two seconds; saved the contiguous video recorded so far.")
+    }
+
+    /// PCM packet duration expressed in the capture clock. AudioDataOutput
+    /// delivers PCM, so count samples rather than estimating fractions of packets.
+    static func audioEndTime(_ buffer: CMSampleBuffer) -> CMTime {
+        let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+        guard pts.isNumeric,
+              let rate = audioSampleRate(buffer) else { return .invalid }
+        return CMTimeAdd(pts, CMTime(value: Int64(CMSampleBufferGetNumSamples(buffer)), timescale: rate))
+    }
+
+    private static func audioSampleRate(_ buffer: CMSampleBuffer) -> CMTimeScale? {
+        guard let format = CMSampleBufferGetFormatDescription(buffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+              asbd.mFormatID == kAudioFormatLinearPCM,
+              asbd.mSampleRate.isFinite, asbd.mSampleRate > 0,
+              asbd.mSampleRate <= Double(Int32.max),
+              asbd.mSampleRate.rounded() == asbd.mSampleRate else { return nil }
+        return CMTimeScale(asbd.mSampleRate)
+    }
+
+    /// Select only whole PCM samples inside the half-open interval [start, end).
+    /// No timestamp rebasing or time stretching is performed here.
+    static func trimAudioBuffer(_ source: CMSampleBuffer, start: CMTime? = nil, end: CMTime? = nil) -> CMSampleBuffer? {
+        let pts = CMSampleBufferGetPresentationTimeStamp(source)
+        let count = CMSampleBufferGetNumSamples(source)
+        guard pts.isNumeric, count > 0, let rate = audioSampleRate(source) else { return nil }
+        var lower = 0
+        var upper = count
+        if let start, start.isNumeric, start > pts {
+            let offset = CMTimeConvertScale(CMTimeSubtract(start, pts), timescale: rate, method: .roundTowardPositiveInfinity)
+            guard offset.isNumeric else { return nil }
+            lower = Int(min(Int64(count), max(0, offset.value)))
+        }
+        if let end, end.isNumeric {
+            let offset = CMTimeConvertScale(CMTimeSubtract(end, pts), timescale: rate, method: .roundTowardNegativeInfinity)
+            guard offset.isNumeric else { return nil }
+            upper = Int(min(Int64(count), max(0, offset.value)))
+        }
+        guard upper > lower else { return nil }
+        if lower == 0 && upper == count { return source }
+        var result: CMSampleBuffer?
+        guard CMSampleBufferCopySampleBufferForRange(
+            allocator: kCFAllocatorDefault, sampleBuffer: source,
+            sampleRange: CFRange(location: lower, length: upper - lower),
+            sampleBufferOut: &result
+        ) == noErr else { return nil }
+        return result
     }
 
     private func drainPendingAudioBuffersLocked(trimFinalBuffer: Bool = false) {
@@ -297,22 +377,19 @@ final class VideoWriter: @unchecked Sendable {
         var drainedCount = 0
         for buffer in pendingAudioBuffers {
             let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
-            let duration = CMSampleBufferGetDuration(buffer)
-            let end = duration.isNumeric ? CMTimeAdd(pts, duration) : pts
+            let end = Self.audioEndTime(buffer)
+            guard end.isNumeric else {
+                audioDrops += 1
+                drainedCount += 1
+                continue
+            }
             if pts >= videoEnd { break }
             if end > videoEnd {
                 guard trimFinalBuffer, input.isReadyForMoreMediaData else { break }
-                let count = CMSampleBufferGetNumSamples(buffer)
-                let remaining = CMTimeSubtract(videoEnd, pts)
-                let keep = Int((remaining.seconds / duration.seconds * Double(count)).rounded(.down))
-                if keep > 0, keep < count {
-                    var trimmed: CMSampleBuffer?
-                    if CMSampleBufferCopySampleBufferForRange(
-                        allocator: kCFAllocatorDefault, sampleBuffer: buffer,
-                        sampleRange: CFRange(location: 0, length: keep), sampleBufferOut: &trimmed
-                    ) == noErr, let trimmed {
-                        _ = input.append(trimmed)
-                    }
+                if let trimmed = Self.trimAudioBuffer(buffer, end: videoEnd) {
+                    if input.append(trimmed) { drainedCount += 1 }
+                } else {
+                    drainedCount += 1
                 }
                 break
             }
@@ -362,9 +439,9 @@ final class VideoWriter: @unchecked Sendable {
     @discardableResult
     func appendFrame(pixelBuffer: CVPixelBuffer, captureTime: CMTime) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
+        defer { reportFailureLocked(); lock.unlock() }
 
-        guard isRecording, captureTime.isNumeric,
+        guard isRecording, !didReportWriterFailure, captureTime.isNumeric,
               let adaptor = pixelBufferAdaptor,
               let input = videoInput,
               hasSufficientDiskSpace() else {
@@ -456,6 +533,13 @@ final class VideoWriter: @unchecked Sendable {
             droppedFrames += 1
             return false
         }
+        // Don't lock the writer into an unbounded duplicate-frame catch-up
+        // after a camera interruption or severe processing stall.
+        guard targetSlot - lastWrittenSlot <= maxRecoverableGapSlots else {
+            droppedFrames += 1
+            reportCaptureStallLocked()
+            return false
+        }
 
         // Drain any pending audio buffers now that video input might have made room
         drainPendingAudioBuffersLocked()
@@ -476,10 +560,8 @@ final class VideoWriter: @unchecked Sendable {
             spinAttempts += 1
         }
 
-        // Fill every missing CFR slot by repeating the last frame. Capping this
-        // at 0.5 seconds used to leave holes in the presentation timeline after
-        // a RAW-capture stall, producing a variable-duration track while claiming
-        // CFR. A long stall now costs temporal freshness, not timeline integrity.
+        // Fill missing CFR slots within the recoverable gap. Longer interruptions
+        // finalize the contiguous track rather than generate seconds of frozen video.
         if let hold = lastPixelBuffer, targetSlot > lastWrittenSlot + 1 {
             var slotToFill = lastWrittenSlot + 1
             while slotToFill < targetSlot {
@@ -539,7 +621,7 @@ final class VideoWriter: @unchecked Sendable {
         guard let mInput = metadataInput,
               let formatDesc = metadataFormatDesc else { return }
 
-        let samples = gyroRecorder.drainSamples(upToElapsedSeconds: elapsedSeconds)
+        let samples = gyroRecorder.pendingSamples(upToElapsedSeconds: elapsedSeconds)
         for sample in samples {
             guard mInput.isReadyForMoreMediaData else { break }
 
@@ -556,7 +638,7 @@ final class VideoWriter: @unchecked Sendable {
                 flags: 0,
                 blockBufferOut: &blockBuffer
             )
-            guard bbStatus == noErr, let bb = blockBuffer else { continue }
+            guard bbStatus == noErr, let bb = blockBuffer else { break }
 
             cammData.withUnsafeBytes { rawBuffer in
                 if let ptr = rawBuffer.baseAddress {
@@ -585,15 +667,16 @@ final class VideoWriter: @unchecked Sendable {
                 sampleSizeArray: [cammData.count],
                 sampleBufferOut: &sampleBuffer
             )
-            guard sbStatus == noErr, let sampleBuffer else { continue }
-            _ = mInput.append(sampleBuffer)
+            guard sbStatus == noErr, let sampleBuffer else { break }
+            guard mInput.append(sampleBuffer) else { break }
+            gyroRecorder.acknowledgeSample()
         }
     }
 
     @discardableResult
     func appendAudio(sampleBuffer: CMSampleBuffer) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
+        defer { reportFailureLocked(); lock.unlock() }
 
         guard isRecording, audioInput != nil,
               CMSampleBufferDataIsReady(sampleBuffer),
@@ -613,26 +696,16 @@ final class VideoWriter: @unchecked Sendable {
 
     private func enqueueRetimedAudioLocked(_ source: CMSampleBuffer) -> Bool {
         guard audioInput != nil, sessionStartTime.isNumeric else { return false }
-        var buffer = source
-        let sourcePTS = CMSampleBufferGetPresentationTimeStamp(buffer)
-        guard sourcePTS.isNumeric else { return false }
-
-        if sourcePTS < sessionStartTime {
-            // Preserve PCM that straddles frame zero by removing only samples
-            // captured before the video anchor.
-            let duration = CMSampleBufferGetDuration(buffer)
-            let count = CMSampleBufferGetNumSamples(buffer)
-            let offset = CMTimeSubtract(sessionStartTime, sourcePTS)
-            guard duration.isNumeric, duration.seconds > 0, offset < duration, count > 0 else { return true }
-            let samplesToTrim = Int((offset.seconds / duration.seconds * Double(count)).rounded(.up))
-            guard samplesToTrim < count else { return true }
-            var trimmed: CMSampleBuffer?
-            guard CMSampleBufferCopySampleBufferForRange(
-                allocator: kCFAllocatorDefault, sampleBuffer: buffer,
-                sampleRange: CFRange(location: samplesToTrim, length: count - samplesToTrim),
-                sampleBufferOut: &trimmed
-            ) == noErr, let trimmed else { return false }
-            buffer = trimmed
+        let sourceEnd = Self.audioEndTime(source)
+        guard sourceEnd.isNumeric else { audioDrops += 1; return false }
+        let earliest = lastAudioEndPTS.isNumeric
+            ? CMTimeAdd(sessionStartTime, lastAudioEndPTS) : sessionStartTime
+        // Drop wholly pre-roll/duplicate packets, but retain the non-overlapping
+        // samples in a packet that straddles the anchor or the last queued packet.
+        if sourceEnd <= earliest { return true }
+        guard let buffer = Self.trimAudioBuffer(source, start: earliest) else {
+            audioDrops += 1
+            return false
         }
 
         var count: CMItemCount = 0
@@ -643,7 +716,7 @@ final class VideoWriter: @unchecked Sendable {
         guard CMSampleBufferGetSampleTimingInfoArray(buffer, entryCount: count, arrayToFill: &timings,
                                                      entriesNeededOut: nil) == noErr else { return false }
 
-        var previousPTS = lastAudioPTS
+        var previousPTS = CMTime.invalid
         for index in timings.indices {
             let pts = CMTimeSubtract(timings[index].presentationTimeStamp, sessionStartTime)
             guard pts.isNumeric, pts >= .zero, !previousPTS.isNumeric || pts > previousPTS else { return false }
@@ -660,9 +733,21 @@ final class VideoWriter: @unchecked Sendable {
             sampleTimingEntryCount: count, sampleTimingArray: &timings, sampleBufferOut: &retimed
         ) == noErr, let retimed else { return false }
 
-        guard pendingAudioBuffers.count < maxPendingAudioBuffers else { return false }
+        let end = Self.audioEndTime(retimed)
+        guard end.isNumeric else { audioDrops += 1; return false }
+        let firstPTS = pendingAudioBuffers.first.map { CMSampleBufferGetPresentationTimeStamp($0) }
+            ?? CMSampleBufferGetPresentationTimeStamp(retimed)
+        guard pendingAudioBuffers.count < maxPendingAudioBuffers,
+              CMTimeSubtract(end, firstPTS).seconds <= maxPendingAudioSeconds else {
+            audioDrops += 1
+            if !didReportWriterFailure {
+                didReportWriterFailure = true
+                onWriterFailure?("Audio backlog exceeded the recoverable window; recording stopped to preserve sync.")
+            }
+            return false
+        }
         pendingAudioBuffers.append(retimed)
-        lastAudioPTS = previousPTS
+        lastAudioEndPTS = end
         drainPendingAudioBuffersLocked()
         return true
     }
@@ -690,7 +775,16 @@ final class VideoWriter: @unchecked Sendable {
         }
 
         if videoEndTime.isNumeric {
-            drainPendingAudioBuffersLocked(trimFinalBuffer: true)
+            let deadline = CACurrentMediaTime() + 0.25
+            while let first = pendingAudioBuffers.first,
+                  CMSampleBufferGetPresentationTimeStamp(first) < videoEndTime,
+                  assetWriter?.status == .writing {
+                let before = pendingAudioBuffers.count
+                drainPendingAudioBuffersLocked(trimFinalBuffer: true)
+                if CACurrentMediaTime() >= deadline { break }
+                if pendingAudioBuffers.count == before { usleep(2000) }
+            }
+            audioDrops += pendingAudioBuffers.filter { CMSampleBufferGetPresentationTimeStamp($0) < videoEndTime }.count
         }
         pendingAudioBuffers.removeAll()
         prerollAudioBuffers.removeAll()
@@ -699,7 +793,7 @@ final class VideoWriter: @unchecked Sendable {
         isRecording = false
         sessionStartTime = .invalid
         lastVideoPTS = .invalid
-        lastAudioPTS = .invalid
+        lastAudioEndPTS = .invalid
         captureClock = nil
         hasStartedSession = false
         lastPixelBuffer = nil
@@ -712,10 +806,18 @@ final class VideoWriter: @unchecked Sendable {
         let real = realFrameCount
         let drops = droppedFrames
         let stalls = backpressureEvents
+        let lostAudio = audioDrops
         let fps = targetFPS
         let videoDurationSeconds = (videoEndTime.isValid && videoEndTime.seconds > 0) ? videoEndTime.seconds : (Double(total) / fps)
 
-        appendGyroMetadataLocked(elapsedSeconds: videoDurationSeconds)
+        gyroRecorder.finishSampling(upToElapsedSeconds: videoDurationSeconds)
+        let gyroEnd = max(0, videoDurationSeconds - 0.01)
+        let gyroDeadline = CACurrentMediaTime() + 0.15
+        while metadataInput != nil, assetWriter?.status == .writing {
+            appendGyroMetadataLocked(elapsedSeconds: gyroEnd)
+            if gyroRecorder.pendingSamples(upToElapsedSeconds: gyroEnd).isEmpty || CACurrentMediaTime() >= gyroDeadline { break }
+            usleep(2000)
+        }
 
         if let writer = assetWriter, writer.status == .writing, videoEndTime.isValid {
             writer.endSession(atSourceTime: videoEndTime)
@@ -728,6 +830,7 @@ final class VideoWriter: @unchecked Sendable {
         // nothing to finalize — report failure instead of silently never
         // invoking completion (which would hang the caller).
         guard let writer else {
+            gyroRecorder.stop()
             completion(nil, NSError(domain: "OwLens", code: 101, userInfo: [NSLocalizedDescriptionKey: "No active asset writer"]))
             return
         }
@@ -743,10 +846,11 @@ final class VideoWriter: @unchecked Sendable {
             return
         }
         guard writer.status == .writing else {
-            gyroRecorder.stop()
-            completion(nil, writer.error ?? NSError(domain: "OwLens", code: 103, userInfo: [
+            let motionError = persistMotionData(for: writer.outputURL)
+            let writerError = writer.error ?? NSError(domain: "OwLens", code: 103, userInfo: [
                 NSLocalizedDescriptionKey: "Video writer failed to finalize file"
-            ]))
+            ])
+            completion(url, Self.combinedFinalizationError(writerError, motionError))
             return
         }
         vIn?.markAsFinished()
@@ -757,27 +861,57 @@ final class VideoWriter: @unchecked Sendable {
             let status = boxedWriter.value.status
             let duration = videoDurationSeconds
             let freshFPS = duration > 0 ? Double(real) / duration : 0
-            print("[VideoWriter] Done. slots=\(total) unique=\(real) held=\(total - real) drops=\(drops) backpressure=\(stalls) freshFPS=\(freshFPS) \(String(format: "%.2f", duration))s @ \(Int(fps))fps status=\(String(describing: status))")
+            print("[VideoWriter] Done. slots=\(total) unique=\(real) held=\(total - real) drops=\(drops) audioDrops=\(lostAudio) backpressure=\(stalls) freshFPS=\(freshFPS) \(String(format: "%.2f", duration))s @ \(Int(fps))fps status=\(String(describing: status))")
             let outputURL = boxedWriter.value.outputURL
-            let gcsvData = self.gyroRecorder.exportGCSVData(videoFileName: outputURL.lastPathComponent)
-            self.gyroRecorder.stop()
+            let motionError = self.persistMotionData(for: outputURL)
             if status != .completed {
                 let err = boxedWriter.value.error ?? NSError(domain: "OwLens", code: 103, userInfo: [NSLocalizedDescriptionKey: "Video writer failed to finalize file"])
                 print("[VideoWriter] Error: \(err)")
-                completion(nil, err)
+                completion(outputURL, Self.combinedFinalizationError(err, motionError))
             } else {
                 Self.patchMebxToCamm(at: outputURL)
 
-                // 1. Always save dedicated .gcsv file to Documents/OwLens Gyro in Files app
-                GyroMotionRecorder.saveGCSVFile(data: gcsvData, videoFileName: outputURL.lastPathComponent)
-
-                // 2. Also write companion .gcsv alongside temporary video file
-                let tempGcsvURL = outputURL.deletingPathExtension().appendingPathExtension("gcsv")
-                try? gcsvData.write(to: tempGcsvURL, options: .atomic)
-
-                completion(url, nil)
+                completion(url, motionError)
             }
         }
+    }
+
+    /// Finalization has stopped sampling. Preserve it before clearing the recorder,
+    /// irrespective of the AVAssetWriter status.
+    private func persistMotionData(for url: URL) -> Error? {
+        let data = gyroRecorder.exportGCSVData(videoFileName: url.lastPathComponent)
+        defer { gyroRecorder.stop() }
+        var sidecarError: Error?
+        do {
+            try Self.writeMotionSidecar(data, beside: url)
+        } catch {
+            sidecarError = error
+        }
+        let fallback = GyroMotionRecorder.saveGCSVFile(data: data, videoFileName: url.lastPathComponent)
+        guard let sidecarError else { return nil }
+        let detail = fallback != nil
+            ? "Motion data saved separately in OwLens Gyro."
+            : "Motion data could not be saved."
+        return NSError(domain: "OwLens", code: 113, userInfo: [
+            NSLocalizedDescriptionKey: "\(detail) Companion GCSV write failed: \(sidecarError.localizedDescription)",
+            NSUnderlyingErrorKey: sidecarError
+        ])
+    }
+
+    static func writeMotionSidecar(_ data: Data, beside url: URL) throws {
+        let target = url.deletingPathExtension().appendingPathExtension("gcsv")
+        guard !FileManager.default.fileExists(atPath: target.path) else {
+            throw CocoaError(.fileWriteFileExists)
+        }
+        try data.write(to: target, options: .atomic)
+    }
+
+    private static func combinedFinalizationError(_ writer: Error, _ motion: Error?) -> Error {
+        guard let motion else { return writer }
+        return NSError(domain: "OwLens", code: 114, userInfo: [
+            NSLocalizedDescriptionKey: "\(writer.localizedDescription). \(motion.localizedDescription)",
+            NSUnderlyingErrorKey: writer
+        ])
     }
 
     /// In-place patch to replace AVFoundation's default 'mebx' sample entry identifier

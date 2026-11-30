@@ -11,13 +11,20 @@ extension MetalPipeline {
     /// pipeline, and asserts the hot pixel is corrected by the Bayer-domain defect-pixel pass.
     /// Returns true if the defect is suppressed; prints diagnostics on failure.
     func runSyntheticHotPixelTest() -> Bool {
+        let moderate = checkSyntheticHotPixel(value: 6_553)
+        let saturated = checkSyntheticHotPixel(value: 16_383)
+        let highlight = checkSyntheticHotPixel(value: 16_383, highlightPatch: true)
+        return moderate && saturated && highlight
+    }
+
+    private func checkSyntheticHotPixel(value: UInt16, highlightPatch: Bool = false) -> Bool {
         let width = 32
         let height = 32
         let hotX = width / 2
         let hotY = height / 2
-        let background: UInt16 = 4096
+        let background: UInt16 = 1024
         guard let buffer = makeSyntheticBayerBuffer(width: width, height: height, background: background,
-                                                    hotPixel: (hotX, hotY, 26_214)) else {
+                                                    hotPixel: (hotX, hotY, value), hotPatchRadius: highlightPatch ? 2 : 0) else {
             print("[SyntheticTest] failed to create pixel buffer")
             return false
         }
@@ -25,7 +32,7 @@ extension MetalPipeline {
         let previousLevels = (blackLevel, whiteLevel, bayerPattern)
         let previousNoise = (noiseShotCoeff, noiseReadCoeff, denoiseStrength)
         let previousColor = (curveType, wbParams, lscParams, greenBalance, zoomFactor)
-        (blackLevel, whiteLevel, bayerPattern) = (0, 1, 0)
+        (blackLevel, whiteLevel, bayerPattern) = (0, 16383.0 / 65535.0, 0)
         (noiseShotCoeff, noiseReadCoeff, denoiseStrength) = (0.0001, 0.0001, 1)
         (curveType, wbParams, greenBalance, zoomFactor) = (.linear, .identity, 1, 1)
         lscParams = LSCParams(radialR: 0, radialG: 0, radialB: 0, radial4R: 0, radial4G: 0, radial4B: 0,
@@ -88,6 +95,12 @@ extension MetalPipeline {
                            from: MTLRegionMake2D(0, 0, readW, readH),
                            mipmapLevel: 0)
         }
+        if highlightPatch {
+            let center = (hotY * readW + hotX) * 4
+            let preserved = (0..<3).allSatisfy { Float(Float16(bitPattern: outputBytes[center + $0])) > 0.95 }
+            if !preserved { print("[SyntheticTest] FAIL: extended saturated highlight was suppressed") }
+            return preserved
+        }
 
         // Inspect the full region affected by the demosaic neighborhood.
         let regionHalf = 2
@@ -104,7 +117,7 @@ extension MetalPipeline {
             }
         }
 
-        let expected = Float(background) / 65_535
+        let expected = Float(background) / 16_383
         let passed = abs(maxValue - expected) < 0.005 && abs(minValue - expected) < 0.005
         if !passed {
             // Find the exact pixel with the max value for debugging
@@ -125,7 +138,8 @@ extension MetalPipeline {
     }
 
     private func makeSyntheticBayerBuffer(width: Int, height: Int, background: UInt16,
-                                          hotPixel: (x: Int, y: Int, value: UInt16)? = nil) -> CVPixelBuffer? {
+                                          hotPixel: (x: Int, y: Int, value: UInt16)? = nil,
+                                          hotPatchRadius: Int = 0) -> CVPixelBuffer? {
         var buffer: CVPixelBuffer?
         let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
         guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_14Bayer_RGGB, attributes, &buffer) == kCVReturnSuccess,
@@ -138,8 +152,12 @@ extension MetalPipeline {
             for x in 0..<width { row[x] = background }
         }
         if let hotPixel {
-            let row = base.advanced(by: hotPixel.y * stride).assumingMemoryBound(to: UInt16.self)
-            row[hotPixel.x] = hotPixel.value
+            for y in max(0, hotPixel.y - hotPatchRadius)...min(height - 1, hotPixel.y + hotPatchRadius) {
+                let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt16.self)
+                for x in max(0, hotPixel.x - hotPatchRadius)...min(width - 1, hotPixel.x + hotPatchRadius) {
+                    row[x] = hotPixel.value
+                }
+            }
         }
         return buffer
     }
@@ -401,6 +419,272 @@ extension MetalPipeline {
         return passed
     }
 
+    /// Exercise both production YUV kernels, signed log encoding and the
+    /// same-buffer metadata transition, using actual GPU-written sample words.
+    func runSignedLogAndPackingRegression() -> Bool {
+        let levels = (blackLevel, whiteLevel, bayerPattern)
+        let color = (curveType, wbParams, lscParams, greenBalance, zoomFactor)
+        let oldDenoise = denoiseStrength
+        let old422 = use422Encoding
+        defer {
+            (blackLevel, whiteLevel, bayerPattern) = levels
+            (curveType, wbParams, lscParams, greenBalance, zoomFactor) = color
+            denoiseStrength = oldDenoise
+            use422Encoding = old422
+        }
+        (blackLevel, whiteLevel, bayerPattern) = (1024.0 / 65535.0, 16383.0 / 65535.0, 0)
+        (wbParams, greenBalance, zoomFactor, denoiseStrength) = (.identity, 1, 1, 0)
+        lscParams = LSCParams(radialR: 0, radialG: 0, radialB: 0, radial4R: 0, radial4G: 0, radial4B: 0,
+                             azimuthR: 0, azimuthG: 0, azimuthB: 0)
+        let width = 16, height = 16
+        for curve in [LogCurveType.appleLog2, .sLog3Approx] {
+            curveType = curve
+            for is422 in [false, true] {
+                use422Encoding = is422
+                for dn: UInt16 in [900, 4200] {
+                    guard let input = makeSyntheticBayerBuffer(width: width, height: height, background: dn) else { return false }
+                    // A flat chromatic field verifies nonintegral chroma packing as well.
+                    let gains = SIMD3<Float>(1.3, 1, 0.7)
+                    wbParams = WhiteBalanceParams(gains: gains, colorMatrix: matrix_identity_float3x3)
+                    let linear = (Float(dn) - 1024) / (16383 - 1024)
+                    let rgb = gains * linear
+                    let halfRGB = SIMD3<Float>(Float(Float16(rgb.x)), Float(Float16(rgb.y)), Float(Float16(rgb.z)))
+                    let encoded = LogCurve.apply(halfRGB, type: curve)
+                    let p = SIMD3<Float>(Float(Float16(encoded.x)), Float(Float16(encoded.y)), Float(Float16(encoded.z)))
+                    let y = simd_dot(p, SIMD3<Float>(0.2627, 0.6780, 0.0593))
+                    let cb = (p.z - y) / 1.8814
+                    let cr = (p.x - y) / 1.4746
+                    let expected = [Int((64 + 876 * y).rounded()),
+                                    Int((512 + 896 * cb).rounded()), Int((512 + 896 * cr).rounded())]
+                    let sem = DispatchSemaphore(value: 0)
+                    var output: CVPixelBuffer?
+                    process(input, encodeWidth: width, encodeHeight: height, encodeAsBGRA: true) { _, pb in
+                        output = pb
+                        sem.signal()
+                    }
+                    guard sem.wait(timeout: .now() + 10) == .success, let pb = output,
+                          CVPixelBufferGetPixelFormatType(pb) == (is422 ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
+                          CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return false }
+                    let actual: [UInt16]
+                    if let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+                       let uvBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1) {
+                        let yPtr = yBase.assumingMemoryBound(to: UInt16.self)
+                        let uvPtr = uvBase.assumingMemoryBound(to: UInt16.self)
+                        actual = [yPtr[0], uvPtr[0], uvPtr[1]]
+                    } else {
+                        actual = []
+                    }
+                    CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+                    guard actual.count == 3,
+                          zip(actual, expected).allSatisfy({ word, code in word & 0x3F == 0 && abs(Int(word >> 6) - code) <= 1 }) else {
+                        print("[PackingRegression] FAIL \(curve) 422=\(is422) DN=\(dn): words=\(actual), expected codes=\(expected)")
+                        return false
+                    }
+                    Self.attachColorMetadata(to: pb, curveType: .appleLog2)
+                    if #available(iOS 26.0, macOS 26.0, *) {
+                        guard let tag = CVBufferCopyAttachment(pb, kCVImageBufferLogTransferFunctionKey, nil),
+                              CFEqual(tag, kCVImageBufferLogTransferFunction_AppleLog2) else { return false }
+                    }
+                    Self.attachColorMetadata(to: pb, curveType: .sLog3Approx)
+                    if #available(iOS 17.2, macOS 14.2, *) {
+                        guard CVBufferCopyAttachment(pb, kCVImageBufferLogTransferFunctionKey, nil) == nil else { return false }
+                    } else {
+                        guard CVBufferCopyAttachment(pb, "LogTransferFunction" as CFString, nil) == nil else { return false }
+                    }
+                    Self.attachColorMetadata(to: pb, curveType: .linear)
+                    guard let transfer = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil),
+                          CFEqual(transfer, kCVImageBufferTransferFunction_Linear) else { return false }
+                }
+            }
+        }
+        return true
+    }
+
+    /// Scope sampling must preserve black and white source pixels rather than
+    /// average a high-frequency checkerboard into a false midtone.
+    func runScopeSamplingRegression() -> Bool {
+        let size = 128
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: size, height: size, mipmapped: false)
+        desc.storageMode = .shared
+        desc.usage = [.shaderRead]
+        guard let texture = device.makeTexture(descriptor: desc) else { return false }
+        var pixels = [UInt16](repeating: 0, count: size * size * 4)
+        for y in 0..<size {
+            for x in 0..<size {
+                let idx = (y * size + x) * 4
+                let value = Float16((x + y) & 1).bitPattern
+                pixels[idx] = value
+                pixels[idx + 1] = value
+                pixels[idx + 2] = value
+                pixels[idx + 3] = Float16(1).bitPattern
+            }
+        }
+        pixels.withUnsafeBytes { bytes in
+            texture.replace(region: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0,
+                            withBytes: bytes.baseAddress!, bytesPerRow: size * 8)
+        }
+        let frame = LogFrameTexture(texture: texture, curve: .sLog3Approx) { _ in }
+        let sem = DispatchSemaphore(value: 0)
+        var result: ScopeData?
+        makeScopeData(from: frame, sampleWidth: 16, sampleHeight: 16) { scope in
+            result = scope
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + 10) == .success, let hist = result?.histogramRed else { return false }
+        return hist.first! > 0 && hist.last! > 0 && hist.dropFirst().dropLast().allSatisfy { $0 == 0 }
+    }
+
+    /// Exercise the real crop and display shaders with clipped edge pixels,
+    /// a binned RAW source, flip180, and recoverable LOG highlights.
+    func runClippingOverlayRegression() -> Bool {
+        guard let library = device.makeDefaultLibrary(),
+              let cropFunction = library.makeFunction(name: "cropAndEncodeLog"),
+              let cropPipeline = try? device.makeComputePipelineState(function: cropFunction),
+              let vertex = library.makeFunction(name: "fullscreenVertex"),
+              let fragment = library.makeFunction(name: "displayFragment") else { return false }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = vertex
+        descriptor.fragmentFunction = fragment
+        descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
+        guard let renderPipeline = try? device.makeRenderPipelineState(descriptor: descriptor) else { return false }
+
+        func texture(_ format: MTLPixelFormat, _ w: Int, _ h: Int, _ usage: MTLTextureUsage) -> MTLTexture? {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h, mipmapped: false)
+            desc.storageMode = .shared
+            desc.usage = usage
+            return device.makeTexture(descriptor: desc)
+        }
+        guard let source = texture(.rgba16Float, 8, 8, [.shaderRead]),
+              let raw = texture(.r16Unorm, 16, 16, [.shaderRead]),
+              let cropped = texture(.rgba16Float, 4, 4, [.shaderRead, .shaderWrite]),
+              let renderTarget = texture(.rgba8Unorm, 4, 4, [.renderTarget]) else { return false }
+        func fillSource(value: Float, clipped: [(Int, Int)]) {
+            var data = [UInt16](repeating: Float16(value).bitPattern, count: 8 * 8 * 4)
+            for i in 0..<64 { data[i * 4 + 3] = Float16(1).bitPattern }
+            for (x, y) in clipped { data[(y * 8 + x) * 4 + 3] = 0 }
+            data.withUnsafeBytes {
+                source.replace(region: MTLRegionMake2D(0, 0, 8, 8), mipmapLevel: 0,
+                               withBytes: $0.baseAddress!, bytesPerRow: 8 * 8)
+            }
+        }
+        var rawData = [UInt16](repeating: 0, count: 16 * 16)
+        rawData[15] = UInt16.max
+        rawData.withUnsafeBytes {
+            raw.replace(region: MTLRegionMake2D(0, 0, 16, 16), mipmapLevel: 0,
+                        withBytes: $0.baseAddress!, bytesPerRow: 16 * 2)
+        }
+        func runCrop(preserve: Bool, flip: Bool, binned: Bool, native: Bool = false) -> [UInt16]? {
+            guard let cb = commandQueue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return nil }
+            var crop = native
+                ? CropParams(scaleX: 1, scaleY: 1, startX: 4.5, startY: 0.5, flip180: flip ? 1 : 0)
+                : CropParams(scaleX: 2, scaleY: 2, startX: 1, startY: 1, flip180: flip ? 1 : 0)
+            crop.preserveClipping = preserve ? 1 : 0
+            crop.rawBinScale = binned ? 2 : 1
+            var curve: Int32 = 3
+            enc.setComputePipelineState(cropPipeline)
+            enc.setTexture(source, index: 0)
+            enc.setTexture(cropped, index: 1)
+            enc.setTexture(raw, index: 2)
+            enc.setBytes(&crop, length: MemoryLayout<CropParams>.stride, index: 0)
+            enc.setBytes(&curve, length: MemoryLayout<Int32>.stride, index: 1)
+            enc.dispatchThreads(MTLSize(width: 4, height: 4, depth: 1), threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 1))
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            guard cb.status == .completed else { return nil }
+            var result = [UInt16](repeating: 0, count: 4 * 4 * 4)
+            result.withUnsafeMutableBytes {
+                cropped.getBytes($0.baseAddress!, bytesPerRow: 4 * 8, from: MTLRegionMake2D(0, 0, 4, 4), mipmapLevel: 0)
+            }
+            return result
+        }
+        struct TestDisplayUniforms {
+            var offset: SIMD2<Int32>
+            var size: SIMD2<Int32>
+            var clipping: Int32 = 1
+            var peaking: Int32 = 0
+            var overlayOnly: Int32 = 1
+            var lut: Int32
+            var curve: Int32 = 3
+            var flip: Int32
+        }
+        func render(lut: Bool, flip: Bool) -> [UInt8]? {
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = renderTarget
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            guard let cb = commandQueue.makeCommandBuffer(), let enc = cb.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+            var uniforms = TestDisplayUniforms(offset: SIMD2(0, 0), size: SIMD2(4, 4),
+                                               lut: lut ? 1 : 0, flip: flip ? 1 : 0)
+            enc.setRenderPipelineState(renderPipeline)
+            enc.setFragmentTexture(source, index: 0)
+            enc.setFragmentBytes(&uniforms, length: MemoryLayout<TestDisplayUniforms>.stride, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            guard cb.status == .completed else { return nil }
+            var result = [UInt8](repeating: 0, count: 4 * 4 * 4)
+            result.withUnsafeMutableBytes {
+                renderTarget.getBytes($0.baseAddress!, bytesPerRow: 4 * 4, from: MTLRegionMake2D(0, 0, 4, 4), mipmapLevel: 0)
+            }
+            return result
+        }
+        let edgePixels = [(0, 0), (7, 0), (0, 7), (7, 7), (4, 0), (0, 4), (7, 4), (4, 7)]
+        let edgeOutput = edgePixels.map { ($0.1 / 2) * 4 + $0.0 / 2 }
+        fillSource(value: 0.18, clipped: edgePixels)
+        guard let baseline = runCrop(preserve: false, flip: false, binned: false),
+              let preserved = runCrop(preserve: true, flip: false, binned: false),
+              let flipped = runCrop(preserve: true, flip: true, binned: false) else { return false }
+        for p in edgeOutput {
+            guard preserved[p * 4 + 3] == 0, flipped[(15 - p) * 4 + 3] == 0 else { return false }
+        }
+        for p in 0..<16 {
+            for c in 0..<3 {
+                let index = p * 4 + c
+                guard baseline[index] == preserved[index] else { return false }
+            }
+        }
+        guard preserved[5 * 4 + 3] == Float16(1).bitPattern,
+              let overlay = render(lut: false, flip: false),
+              let flippedOverlay = render(lut: false, flip: true) else { return false }
+        for p in edgeOutput {
+            guard overlay[p * 4 + 3] > 0, flippedOverlay[(15 - p) * 4 + 3] > 0 else { return false }
+        }
+        guard overlay[5 * 4 + 3] == 0 else { return false }
+        fillSource(value: 0.18, clipped: [])
+        guard let binned = runCrop(preserve: true, flip: false, binned: true),
+              binned[3 * 4 + 3] == 0, binned[5 * 4 + 3] == Float16(1).bitPattern else { return false }
+        // A native-size RGB crop must still detect all four unbinned sensels,
+        // including the far edge and 180-degree output rotation.
+        guard let nativeBaseline = runCrop(preserve: false, flip: false, binned: true, native: true),
+              let native = runCrop(preserve: true, flip: false, binned: true, native: true),
+              let nativeFlip = runCrop(preserve: true, flip: true, binned: true, native: true),
+              native[3 * 4 + 3] == 0, nativeFlip[12 * 4 + 3] == 0,
+              native[5 * 4 + 3] == Float16(1).bitPattern else { return false }
+        for p in 0..<16 {
+            for c in 0..<3 {
+                guard native[p * 4 + c] == nativeBaseline[p * 4 + c] else { return false }
+            }
+        }
+        // Check the exact dimensions used by current Open Gate and HD
+        // recording. Never let the optimization upscale recording output.
+        guard Self.canBinRAW(rawWidth: 4032, rawHeight: 3024, outputWidth: 2016, outputHeight: 1512, zoom: 1),
+              Self.canBinRAW(rawWidth: 4032, rawHeight: 3024, outputWidth: 1920, outputHeight: 1080, zoom: 1),
+              Self.canBinRAW(rawWidth: 4000, rawHeight: 3000, outputWidth: 1920, outputHeight: 1440, zoom: 1),
+              !Self.canBinRAW(rawWidth: 4000, rawHeight: 3000, outputWidth: 2016, outputHeight: 1512, zoom: 1),
+              !Self.canBinRAW(rawWidth: 4032, rawHeight: 3024, outputWidth: 2016, outputHeight: 1512, zoom: 1.1),
+              !Self.canBinRAW(rawWidth: 4032, rawHeight: 3024, outputWidth: 2018, outputHeight: 1512, zoom: 1),
+              !Self.canBinRAW(rawWidth: 4032, rawHeight: 3024, outputWidth: 2016, outputHeight: 1514, zoom: 1) else { return false }
+        // A scene-linear white above SDR range remains valid in Apple Log 2.
+        fillSource(value: 0.69336945 + 0.08550479 * log2(1.2 + 0.00964052), clipped: [])
+        guard let log = render(lut: false, flip: false),
+              let sdr = render(lut: true, flip: false),
+              (0..<16).allSatisfy({ log[$0 * 4 + 3] == 0 && sdr[$0 * 4 + 3] > 0 }) else { return false }
+        print("[ClippingRegression] PASS: edges, flip, binning, RGB preservation, LOG vs SDR")
+        return true
+    }
+
     /// Verifies that the log OETFs are anchored directly to scene-linear reflectance with
     /// no sensor-to-scene pre-gain and no artificial highlight shoulder.
     static func runHighlightShoulderTest() -> Bool {
@@ -547,10 +831,12 @@ extension MetalPipeline {
 
         // Warm up
         let warmupSem = DispatchSemaphore(value: 0)
-        process(buffer, encodeWidth: width, encodeHeight: height, encodeAsBGRA: true) { _, _ in
+        var warmupOK = false
+        process(buffer, encodeWidth: width, encodeHeight: height, encodeAsBGRA: true) { frame, pb in
+            warmupOK = frame != nil && pb != nil
             warmupSem.signal()
         }
-        warmupSem.wait()
+        guard warmupSem.wait(timeout: .now() + 10) == .success, warmupOK else { return false }
 
         // Benchmark 10 iterations
         let iterations = 10
@@ -558,12 +844,14 @@ extension MetalPipeline {
         for _ in 0..<iterations {
             let t0 = CACurrentMediaTime()
             let sem = DispatchSemaphore(value: 0)
-            process(buffer, encodeWidth: width, encodeHeight: height, encodeAsBGRA: true) { _, _ in
+            var iterationOK = false
+            process(buffer, encodeWidth: width, encodeHeight: height, encodeAsBGRA: true) { frame, pb in
                 let dt = (CACurrentMediaTime() - t0) * 1000.0
                 totalMs += dt
+                iterationOK = frame != nil && pb != nil
                 sem.signal()
             }
-            sem.wait()
+            guard sem.wait(timeout: .now() + 10) == .success, iterationOK else { return false }
         }
 
         let avgMs = totalMs / Double(iterations)
@@ -603,10 +891,9 @@ extension MetalPipeline {
             }
             verifySem.signal()
         }
-        verifySem.wait()
+        let verified = verifySem.wait(timeout: .now() + 10) == .success
         self.curveType = oldCurve
-
-        return pass
+        return verified && pass
     }
 
     /// Validates Auto Exposure shutter angle calculations, stop-index nearest matching,
@@ -676,7 +963,7 @@ extension MetalPipeline {
             bitratePreset: .mbps100,
             includeAudio: true
         )
-        let expectedBps = (100_000_000.0 + 128_000.0) / 8.0
+        let expectedBps = (100_000_000.0 + 256_000.0) / 8.0
         if abs(bps - expectedBps) > 1e-2 {
             print("[AE/AWBTest] FAIL: Expected bps \(expectedBps), got \(bps)")
             allPassed = false

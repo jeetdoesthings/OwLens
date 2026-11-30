@@ -5,6 +5,13 @@
 build/
 DerivedData/
 *.xcodeproj
+!OwLens.xcodeproj/
+OwLens.xcodeproj/*
+!OwLens.xcodeproj/project.pbxproj
+!OwLens.xcodeproj/xcshareddata/
+OwLens.xcodeproj/xcshareddata/*
+!OwLens.xcodeproj/xcshareddata/xcschemes/
+!OwLens.xcodeproj/xcshareddata/xcschemes/OwLens.xcscheme
 *.xcworkspace
 !default.xcworkspace
 xcuserdata/

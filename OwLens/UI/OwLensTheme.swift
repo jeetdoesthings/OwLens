@@ -58,6 +58,10 @@ enum OwLensTheme {
     static let glassBaseHeavy = Color.black.opacity(0.60)
     static let glassActive = Color.white.opacity(0.95)
     static let glassActiveBg = Color.white.opacity(0.12)
+    static var selectedInk: Color {
+        if #available(iOS 26.0, *) { return .white }
+        return .black
+    }
 
     // ── Borders & Strokes ──
     static let glassBorder = Color.white.opacity(0.12)
@@ -73,10 +77,10 @@ enum OwLensTheme {
     static let textDisabled = Color.white.opacity(0.20)
 
     // ── Dimensions ──
-    static let radiusCard: CGFloat = 10
+    static let radiusCard: CGFloat = 13
     static let radiusSm: CGFloat = 6
     static let radiusMd: CGFloat = 10
-    static let radiusLg: CGFloat = 12
+    static let radiusLg: CGFloat = 18
     static let radiusXl: CGFloat = 16
     static let radiusPill: CGFloat = 10
     static let touchTargetMin: CGFloat = 44
@@ -111,9 +115,23 @@ struct GlassPanelModifier: ViewModifier {
     var border: Color = OwLensTheme.glassBorder
     var background: Color = OwLensTheme.glassBase
     var useMaterial: Bool = true
+    var interactive: Bool = false
 
+    @ViewBuilder
     func body(content: Content) -> some View {
-        content
+        if #available(iOS 26.0, *), useMaterial {
+            content
+                .glassEffect(.regular.interactive(interactive),
+                             in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay {
+                    if border != OwLensTheme.glassBorder && border != OwLensTheme.glassBorderActive {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .strokeBorder(border, lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                }
+        } else {
+            content
             .background {
                 if useMaterial {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -131,6 +149,7 @@ struct GlassPanelModifier: ViewModifier {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(border, lineWidth: 0.5)
             )
+        }
     }
 }
 
@@ -140,8 +159,19 @@ struct GlassPillModifier: ViewModifier {
     var customBorder: Color? = nil
     var useMaterial: Bool = true
 
+    @ViewBuilder
     func body(content: Content) -> some View {
-        content
+        if #available(iOS 26.0, *), useMaterial {
+            content
+                .glassEffect(.regular.interactive(!isDisabled), in: Capsule())
+                .overlay {
+                    if isSelected {
+                        Capsule().strokeBorder(.white.opacity(0.55), lineWidth: 0.8)
+                            .allowsHitTesting(false)
+                    }
+                }
+        } else {
+            content
             .background {
                 if isSelected {
                     Capsule(style: .continuous)
@@ -162,6 +192,7 @@ struct GlassPillModifier: ViewModifier {
                 Capsule(style: .continuous)
                     .strokeBorder(customBorder ?? (isSelected ? Color.clear : OwLensTheme.glassBorder), lineWidth: 0.5)
             )
+        }
     }
 }
 
@@ -170,9 +201,10 @@ extension View {
         cornerRadius: CGFloat = OwLensTheme.radiusMd,
         border: Color = OwLensTheme.glassBorder,
         background: Color = OwLensTheme.glassBase,
-        useMaterial: Bool = true
+        useMaterial: Bool = true,
+        interactive: Bool = false
     ) -> some View {
-        modifier(GlassPanelModifier(cornerRadius: cornerRadius, border: border, background: background, useMaterial: useMaterial))
+        modifier(GlassPanelModifier(cornerRadius: cornerRadius, border: border, background: background, useMaterial: useMaterial, interactive: interactive))
     }
 
     func glassPill(
@@ -182,5 +214,56 @@ extension View {
         useMaterial: Bool = true
     ) -> some View {
         modifier(GlassPillModifier(isSelected: isSelected, isDisabled: isDisabled, customBorder: customBorder, useMaterial: useMaterial))
+    }
+
+    /// Group neighboring native effects without changing their layout or hit areas.
+    @ViewBuilder
+    func owGlassGroup() -> some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 3) { self }
+        } else {
+            self
+        }
+    }
+
+    /// Selected controls retain the system glass material with a distinct selection outline.
+    @ViewBuilder
+    func glassDeckTile(selected: Bool, disabled: Bool) -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassSelection(selected: selected, disabled: disabled)
+        } else if selected {
+            self.background(RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
+                .fill(OwLensTheme.glassActive))
+        } else {
+            self.glassPanel(cornerRadius: OwLensTheme.radiusCard,
+                            background: disabled ? OwLensTheme.glassBase.opacity(0.3) : OwLensTheme.glassBase,
+                            interactive: !disabled)
+        }
+    }
+
+    @ViewBuilder
+    func glassCircle(interactive: Bool = true, selected: Bool = false) -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular.interactive(interactive), in: Circle())
+        } else {
+            self.background(Circle().fill(OwLensTheme.glassBase))
+                .overlay(Circle().strokeBorder(OwLensTheme.glassBorder, lineWidth: 0.5))
+        }
+    }
+
+    @ViewBuilder
+    func glassSelection(selected: Bool, disabled: Bool = false, radius: CGFloat = OwLensTheme.radiusCard) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular.interactive(!disabled), in: shape)
+                .overlay {
+                    if selected {
+                        shape.strokeBorder(.white.opacity(0.55), lineWidth: 0.8)
+                            .allowsHitTesting(false)
+                    }
+                }
+        } else {
+            self.background(shape.fill(selected ? OwLensTheme.glassActive : OwLensTheme.glassBase))
+        }
     }
 }

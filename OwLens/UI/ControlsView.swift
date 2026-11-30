@@ -71,10 +71,10 @@ struct ControlsView: View {
                 }
         )
         .animation(.easeInOut(duration: 0.22), value: viewModel.isHUDHidden)
-        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: viewModel.activePanel)
-        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: viewModel.isRecording)
-        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: viewModel.controlsLocked)
-        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: viewModel.showScopes)
+        .animation(.smooth(duration: 0.28), value: viewModel.activePanel)
+        .animation(.smooth(duration: 0.28), value: viewModel.isRecording)
+        .animation(.smooth(duration: 0.28), value: viewModel.controlsLocked)
+        .animation(.smooth(duration: 0.28), value: viewModel.showScopes)
     }
 
     // MARK: - Screen Safe Area & Notch Geometry Helper
@@ -158,6 +158,7 @@ struct ControlsView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(.trailing, safeTrailing)
         }
+        .owGlassGroup()
         .padding(.top, safeTop)
     }
 
@@ -327,7 +328,7 @@ struct ControlsView: View {
         }
         .padding(.horizontal, 7)
         .frame(height: 30)
-        .glassPanel(cornerRadius: OwLensTheme.radiusCard)
+        .glassPanel(cornerRadius: OwLensTheme.radiusCard, interactive: true)
         .contentShape(Rectangle())
         .onTapGesture {
             guard !isTopLocked else { return }
@@ -364,7 +365,7 @@ struct ControlsView: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 30)
-        .glassPanel(cornerRadius: OwLensTheme.radiusCard)
+        .glassPanel(cornerRadius: OwLensTheme.radiusCard, interactive: true)
         .contentShape(Rectangle())
         .onTapGesture {
             guard !isTopLocked else { return }
@@ -397,7 +398,7 @@ struct ControlsView: View {
             .foregroundColor(isTopLocked ? OwLensTheme.textDisabled : (viewModel.denoiseStrength > 0.001 ? OwLensTheme.accent : OwLensTheme.textSecondary))
             .padding(.horizontal, 7)
             .frame(height: 30)
-            .glassPanel(cornerRadius: OwLensTheme.radiusCard)
+            .glassPanel(cornerRadius: OwLensTheme.radiusCard, interactive: true)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -418,7 +419,7 @@ struct ControlsView: View {
                     .foregroundColor(isTopLocked ? OwLensTheme.textDisabled : OwLensTheme.textSecondary)
             }
             .frame(width: 34, height: 30)
-            .glassPanel(cornerRadius: OwLensTheme.radiusCard)
+            .glassPanel(cornerRadius: OwLensTheme.radiusCard, interactive: true)
             .contentShape(Rectangle())
             .onTapGesture {
                 guard !isTopLocked else { return }
@@ -485,7 +486,7 @@ struct ControlsView: View {
 
         }
         .padding(4)
-        .glassPanel(cornerRadius: OwLensTheme.radiusLg, background: OwLensTheme.glassBaseHeavy)
+        .owGlassGroup()
         .padding(.leading, safeLeading)
     }
 
@@ -508,12 +509,9 @@ struct ControlsView: View {
                         .font(.system(size: 14, weight: .medium))
                 }
             }
-            .foregroundColor(isActive ? .black : OwLensTheme.textSecondary)
+            .foregroundColor(isActive ? OwLensTheme.selectedInk : OwLensTheme.textSecondary)
             .frame(width: 38, height: 38)
-            .background(
-                RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                    .fill(isActive ? OwLensTheme.glassActive : Color.clear)
-            )
+            .glassSelection(selected: isActive, radius: OwLensTheme.radiusCard)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -577,6 +575,7 @@ struct ControlsView: View {
             // Audio Source with Live VU Meter
             audioDeckTile
         }
+        .owGlassGroup()
         .padding(.horizontal, 40)
         .padding(.bottom, safeBottom)
     }
@@ -610,26 +609,19 @@ struct ControlsView: View {
             VStack(spacing: 2) {
                 Text(title)
                     .font(.appMono(.medium, size: 7))
-                    .foregroundColor(isSelected ? .black.opacity(0.50) : OwLensTheme.textMuted)
+                    .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.50) : OwLensTheme.textMuted)
                 Text(value)
                     .font(.appMono(.semiBold, size: 12))
-                    .foregroundColor(isSelected ? .black : (isDisabled ? OwLensTheme.textDisabled : OwLensTheme.textPrimary))
+                    .foregroundColor(isSelected ? OwLensTheme.selectedInk : (isDisabled ? OwLensTheme.textDisabled : OwLensTheme.textPrimary))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                 Text(subvalue)
                     .font(.appMono(.regular, size: 7))
-                    .foregroundColor(isSelected ? .black.opacity(0.40) : OwLensTheme.textMuted)
+                    .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.40) : OwLensTheme.textMuted)
                     .lineLimit(1)
             }
             .frame(width: width, height: 44)
-            .background(
-                RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                    .fill(isSelected ? OwLensTheme.glassActive : (isDisabled ? OwLensTheme.glassBase.opacity(0.3) : OwLensTheme.glassBaseHeavy))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                    .strokeBorder(isSelected ? Color.clear : OwLensTheme.glassBorder, lineWidth: 0.5)
-            )
+            .glassDeckTile(selected: isSelected, disabled: isDisabled)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -672,6 +664,7 @@ struct ControlsView: View {
                     .frame(maxWidth: 560)
             }
         }
+        .owGlassGroup()
         .padding(.horizontal, 80)
     }
 
@@ -750,10 +743,10 @@ struct ControlsView: View {
                                 HStack(spacing: 6) {
                                     Text(curve.displayName)
                                         .font(.appFont(isSelected ? .semiBold : .medium, size: 12))
-                                        .foregroundColor(isSelected ? .black : OwLensTheme.textPrimary)
+                                        .foregroundColor(isSelected ? OwLensTheme.selectedInk : OwLensTheme.textPrimary)
                                     Text("10-BIT")
                                         .font(.appMono(.bold, size: 8))
-                                        .foregroundColor(isSelected ? .black.opacity(0.75) : .white)
+                                        .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.75) : .white)
                                         .padding(.horizontal, 4)
                                         .padding(.vertical, 1.5)
                                         .background(
@@ -763,25 +756,18 @@ struct ControlsView: View {
                                 }
                                 Text(curve == .appleLog2 ? "Apple Wide Gamut · Apple Log 2 OETF · calibration required" : "S-Log3 transfer · BT.2020 container · manual CST required")
                                     .font(.appFont(.regular, size: 9))
-                                    .foregroundColor(isSelected ? .black.opacity(0.60) : OwLensTheme.textSecondary)
+                                    .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.60) : OwLensTheme.textSecondary)
                             }
                             Spacer()
                             if isSelected {
                                 Image(systemName: "checkmark.circle.fill")
-                                    .foregroundColor(.black)
+                                    .foregroundColor(OwLensTheme.selectedInk)
                                     .font(.system(size: 14, weight: .semibold))
                             }
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
-                        .background(
-                            RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                                .fill(isSelected ? OwLensTheme.glassActive : OwLensTheme.glassBase)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                                .strokeBorder(isSelected ? Color.clear : OwLensTheme.glassBorder, lineWidth: 0.5)
-                        )
+                        .glassSelection(selected: isSelected, radius: OwLensTheme.radiusCard)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -861,13 +847,10 @@ struct ControlsView: View {
                         } label: {
                             Text(angle == 180.0 ? "180°" : String(format: "%.1f°", angle))
                                 .font(.appMono(isMatch ? .semiBold : .regular, size: 9))
-                                .foregroundColor(isMatch ? .black : OwLensTheme.textSecondary)
+                                .foregroundColor(isMatch ? OwLensTheme.selectedInk : OwLensTheme.textSecondary)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 4)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(isMatch ? OwLensTheme.glassActive : OwLensTheme.glassBase)
-                                 )
+                                .glassSelection(selected: isMatch, radius: 6)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -924,13 +907,10 @@ struct ControlsView: View {
                                     Text("\(Int(item.2))K")
                                         .font(.appFont(isMatch ? .semiBold : .regular, size: 9))
                                 }
-                                .foregroundColor(isMatch ? .black : OwLensTheme.textSecondary)
+                                .foregroundColor(isMatch ? OwLensTheme.selectedInk : OwLensTheme.textSecondary)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 4)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(isMatch ? OwLensTheme.glassActive : OwLensTheme.glassBase)
-                                 )
+                                .glassSelection(selected: isMatch, radius: 6)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -963,13 +943,10 @@ struct ControlsView: View {
                 } label: {
                     Text("TAP AF")
                         .font(.appFont(viewModel.isAutoFocus ? .semiBold : .regular, size: 10))
-                        .foregroundColor(viewModel.isAutoFocus ? .black : OwLensTheme.textSecondary)
+                        .foregroundColor(viewModel.isAutoFocus ? OwLensTheme.selectedInk : OwLensTheme.textSecondary)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(viewModel.isAutoFocus ? OwLensTheme.glassActive : OwLensTheme.glassBase)
-                        )
+                        .glassSelection(selected: viewModel.isAutoFocus, radius: 6)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -980,13 +957,10 @@ struct ControlsView: View {
                 } label: {
                     Text("MF")
                         .font(.appFont(!viewModel.isAutoFocus ? .semiBold : .regular, size: 10))
-                        .foregroundColor(!viewModel.isAutoFocus ? .black : OwLensTheme.textSecondary)
+                        .foregroundColor(!viewModel.isAutoFocus ? OwLensTheme.selectedInk : OwLensTheme.textSecondary)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(!viewModel.isAutoFocus ? OwLensTheme.glassActive : OwLensTheme.glassBase)
-                        )
+                        .glassSelection(selected: !viewModel.isAutoFocus, radius: 6)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1036,21 +1010,14 @@ struct ControlsView: View {
                             VStack(spacing: 3) {
                                 Text(fmt.displayName)
                                     .font(.appFont(isSelected ? .semiBold : .regular, size: 11))
-                                    .foregroundColor(isSelected ? .black : OwLensTheme.textPrimary)
+                                    .foregroundColor(isSelected ? OwLensTheme.selectedInk : OwLensTheme.textPrimary)
                                 Text(fmt.detailLabel)
                                     .font(.appMono(.regular, size: 9))
-                                    .foregroundColor(isSelected ? .black.opacity(0.5) : OwLensTheme.textMuted)
+                                    .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.5) : OwLensTheme.textMuted)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
-                            .background(
-                                RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                                    .fill(isSelected ? OwLensTheme.glassActive : OwLensTheme.glassBase)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                                    .strokeBorder(isSelected ? Color.clear : OwLensTheme.glassBorder, lineWidth: 0.5)
-                            )
+                            .glassSelection(selected: isSelected, radius: OwLensTheme.radiusCard)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -1084,21 +1051,14 @@ struct ControlsView: View {
                             VStack(spacing: 2) {
                                 Text(codec.displayName)
                                     .font(.appFont(isSelected ? .semiBold : .regular, size: 11))
-                                    .foregroundColor(isSelected ? .black : OwLensTheme.textPrimary)
+                                    .foregroundColor(isSelected ? OwLensTheme.selectedInk : OwLensTheme.textPrimary)
                                 Text(codec == .hevc ? "10-bit H.265" : "Intra-frame")
                                     .font(.appMono(.regular, size: 8))
-                                    .foregroundColor(isSelected ? .black.opacity(0.5) : OwLensTheme.textMuted)
+                                    .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.5) : OwLensTheme.textMuted)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
-                            .background(
-                                RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                                    .fill(isSelected ? OwLensTheme.glassActive : OwLensTheme.glassBase)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                                    .strokeBorder(isSelected ? Color.clear : OwLensTheme.glassBorder, lineWidth: 0.5)
-                            )
+                            .glassSelection(selected: isSelected, radius: OwLensTheme.radiusCard)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -1135,17 +1095,14 @@ struct ControlsView: View {
                                 VStack(spacing: 2) {
                                     Text(bit.displayName)
                                         .font(.appMono(isSelected ? .semiBold : .regular, size: 11))
-                                        .foregroundColor(isSelected ? .black : OwLensTheme.textPrimary)
+                                        .foregroundColor(isSelected ? OwLensTheme.selectedInk : OwLensTheme.textPrimary)
                                     Text(bit == viewModel.selectedFormat.suggestedBitratePreset ? "Rec" : "Target")
                                         .font(.appMono(.regular, size: 8))
-                                        .foregroundColor(isSelected ? .black.opacity(0.5) : OwLensTheme.textMuted)
+                                        .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.5) : OwLensTheme.textMuted)
                                 }
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 8)
-                                .background(
-                                    RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                                        .fill(isSelected ? OwLensTheme.glassActive : OwLensTheme.glassBase)
-                                )
+                                .glassSelection(selected: isSelected, radius: OwLensTheme.radiusCard)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -1188,13 +1145,10 @@ struct ControlsView: View {
                                     Text(src.name)
                                         .font(.appFont(isSelected ? .semiBold : .regular, size: 11))
                                 }
-                                .foregroundColor(isSelected ? .black : OwLensTheme.textPrimary)
+                                .foregroundColor(isSelected ? OwLensTheme.selectedInk : OwLensTheme.textPrimary)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
-                                .background(
-                                    RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                                        .fill(isSelected ? OwLensTheme.glassActive : OwLensTheme.glassBase)
-                                )
+                                .glassSelection(selected: isSelected, radius: OwLensTheme.radiusCard)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -1222,13 +1176,10 @@ struct ControlsView: View {
                             Text(dest.label)
                                 .font(.appFont(isSelected ? .semiBold : .regular, size: 11))
                         }
-                        .foregroundColor(isSelected ? .black : OwLensTheme.textPrimary)
+                        .foregroundColor(isSelected ? OwLensTheme.selectedInk : OwLensTheme.textPrimary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .background(
-                            RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                                .fill(isSelected ? OwLensTheme.glassActive : OwLensTheme.glassBase)
-                        )
+                        .glassSelection(selected: isSelected, radius: OwLensTheme.radiusCard)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -1252,18 +1203,15 @@ struct ControlsView: View {
                         VStack(spacing: 2) {
                             Text(lens.shortLabel)
                                 .font(.appFont(isSelected ? .semiBold : .regular, size: 12))
-                                .foregroundColor(isSelected ? .black : OwLensTheme.textPrimary)
+                                .foregroundColor(isSelected ? OwLensTheme.selectedInk : OwLensTheme.textPrimary)
                             Text(lens.name)
                                 .font(.appFont(.regular, size: 8))
-                                .foregroundColor(isSelected ? .black.opacity(0.5) : OwLensTheme.textMuted)
+                                .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.5) : OwLensTheme.textMuted)
                                 .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                                .fill(isSelected ? OwLensTheme.glassActive : OwLensTheme.glassBase)
-                        )
+                        .glassSelection(selected: isSelected, radius: OwLensTheme.radiusCard)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -1292,6 +1240,7 @@ struct ControlsView: View {
                     .font(.system(size: 11, weight: .bold))
                     .foregroundColor(OwLensTheme.textSecondary)
                     .frame(width: 44, height: 44)
+                    .glassCircle()
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1318,18 +1267,11 @@ struct ControlsView: View {
                         .frame(width: 6, height: 6)
                     Text(autoLabel)
                         .font(.appMono(.bold, size: 9))
-                        .foregroundColor(isAutoOn.wrappedValue ? OwLensTheme.textPrimary : OwLensTheme.textMuted)
+                        .foregroundColor(isAutoOn.wrappedValue ? OwLensTheme.selectedInk : OwLensTheme.textMuted)
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .background(
-                    Capsule()
-                        .fill(isAutoOn.wrappedValue ? OwLensTheme.glassActiveBg : OwLensTheme.glassBase)
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(isAutoOn.wrappedValue ? OwLensTheme.glassBorderActive : OwLensTheme.glassBorder, lineWidth: 0.5)
-                )
+                .glassPill(isSelected: isAutoOn.wrappedValue)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1342,6 +1284,7 @@ struct ControlsView: View {
                     .font(.system(size: 11, weight: .bold))
                     .foregroundColor(OwLensTheme.textSecondary)
                     .frame(width: 44, height: 44)
+                    .glassCircle()
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1365,8 +1308,7 @@ struct ControlsView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(OwLensTheme.textPrimary)
                     .frame(width: 32, height: 32)
-                    .background(Circle().fill(OwLensTheme.glassBase))
-                    .overlay(Circle().strokeBorder(OwLensTheme.glassBorder, lineWidth: 0.5))
+                    .glassCircle()
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1391,8 +1333,7 @@ struct ControlsView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(OwLensTheme.textPrimary)
                     .frame(width: 32, height: 32)
-                    .background(Circle().fill(OwLensTheme.glassBase))
-                    .overlay(Circle().strokeBorder(OwLensTheme.glassBorder, lineWidth: 0.5))
+                    .glassCircle()
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1416,8 +1357,7 @@ struct ControlsView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(OwLensTheme.textPrimary)
                     .frame(width: 32, height: 32)
-                    .background(Circle().fill(OwLensTheme.glassBase))
-                    .overlay(Circle().strokeBorder(OwLensTheme.glassBorder, lineWidth: 0.5))
+                    .glassCircle()
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1437,8 +1377,7 @@ struct ControlsView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(OwLensTheme.textPrimary)
                     .frame(width: 32, height: 32)
-                    .background(Circle().fill(OwLensTheme.glassBase))
-                    .overlay(Circle().strokeBorder(OwLensTheme.glassBorder, lineWidth: 0.5))
+                    .glassCircle()
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1467,8 +1406,7 @@ struct ControlsView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(OwLensTheme.textPrimary)
                     .frame(width: 32, height: 32)
-                    .background(Circle().fill(OwLensTheme.glassBase))
-                    .overlay(Circle().strokeBorder(OwLensTheme.glassBorder, lineWidth: 0.5))
+                    .glassCircle()
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1486,8 +1424,7 @@ struct ControlsView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(OwLensTheme.textPrimary)
                     .frame(width: 32, height: 32)
-                    .background(Circle().fill(OwLensTheme.glassBase))
-                    .overlay(Circle().strokeBorder(OwLensTheme.glassBorder, lineWidth: 0.5))
+                    .glassCircle()
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1511,8 +1448,7 @@ struct ControlsView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(OwLensTheme.textPrimary)
                     .frame(width: 32, height: 32)
-                    .background(Circle().fill(OwLensTheme.glassBase))
-                    .overlay(Circle().strokeBorder(OwLensTheme.glassBorder, lineWidth: 0.5))
+                    .glassCircle()
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1533,8 +1469,7 @@ struct ControlsView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(OwLensTheme.textPrimary)
                     .frame(width: 32, height: 32)
-                    .background(Circle().fill(OwLensTheme.glassBase))
-                    .overlay(Circle().strokeBorder(OwLensTheme.glassBorder, lineWidth: 0.5))
+                    .glassCircle()
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1617,6 +1552,8 @@ struct ControlsView: View {
                         .frame(width: 48, height: 48)
                 }
             }
+            .frame(width: 68, height: 68)
+            .glassCircle(interactive: !viewModel.isSaving && !viewModel.isDeviceUnsupportedForLog)
             .frame(width: 104, height: 68)
             .contentShape(Rectangle())
         }
@@ -1660,8 +1597,8 @@ struct ControlsView: View {
     private var thermalMessage: String {
         switch viewModel.thermalState {
         case .fair: return "Device Warming"
-        case .serious: return "Thermal Throttling Imminent"
-        case .critical: return "Critical Temperature"
+        case .serious: return "Thermal throttling — reduced processing quality"
+        case .critical: return "Critical temperature — reduced processing quality"
         default: return ""
         }
     }
@@ -1699,11 +1636,11 @@ private struct LensAndZoomWheelControl: View {
 
             verticalLensButtons
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: isExpanded)
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: zoomMonitor.isWheelActive)
+        .animation(.smooth(duration: 0.28), value: isExpanded)
+        .animation(.smooth(duration: 0.28), value: zoomMonitor.isWheelActive)
         .onChange(of: viewModel.activePanel) { _, panel in
             if panel != nil && isExpanded {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                withAnimation(.smooth(duration: 0.24)) {
                     zoomMonitor.hideWheelAndSwitcher()
                 }
             }
@@ -1732,7 +1669,7 @@ private struct LensAndZoomWheelControl: View {
                         onDragStart: {
                             zoomMonitor.cancelDismiss()
                             if !zoomMonitor.isSwitcherExpanded {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                withAnimation(.smooth(duration: 0.28)) {
                                     zoomMonitor.showWheelAndSwitcher()
                                 }
                             }
@@ -1752,16 +1689,9 @@ private struct LensAndZoomWheelControl: View {
         }
         .padding(.horizontal, 3)
         .padding(.vertical, 4)
-        .background(
-            Capsule()
-                .fill(OwLensTheme.glassBaseHeavy)
-        )
-        .overlay(
-            Capsule()
-                .strokeBorder(OwLensTheme.glassBorder, lineWidth: 0.5)
-        )
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: isExpanded)
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: viewModel.selectedLens?.id)
+        .owGlassGroup()
+        .animation(.smooth(duration: 0.32), value: isExpanded)
+        .animation(.smooth(duration: 0.28), value: viewModel.selectedLens?.id)
     }
 
     private func handleSelectOtherLens(_ lens: LensOption) {
@@ -1773,7 +1703,7 @@ private struct LensAndZoomWheelControl: View {
             zoomMonitor.scheduleDismiss(delaySeconds: 3.5)
         } else {
             Haptics.selection()
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            withAnimation(.smooth(duration: 0.28)) {
                 viewModel.selectedLens = lens
                 zoomMonitor.resetZoom()
             }
@@ -1787,12 +1717,12 @@ private struct LensAndZoomWheelControl: View {
         Button {
             Haptics.selection()
             if zoomMonitor.zoomFactor > 1.02 {
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                withAnimation(.smooth(duration: 0.25)) {
                     zoomMonitor.resetZoom()
                 }
                 zoomMonitor.scheduleDismiss(delaySeconds: 3.5)
             } else {
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                withAnimation(.smooth(duration: 0.25)) {
                     zoomMonitor.hideWheelAndSwitcher()
                 }
             }
@@ -1808,6 +1738,8 @@ private struct LensAndZoomWheelControl: View {
                     .foregroundColor(.white.opacity(0.70))
                     .shadow(color: Color.black.opacity(0.8), radius: 2)
             }
+            .padding(6)
+            .glassPanel(interactive: true)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1988,49 +1920,20 @@ private struct LensButtonView: View {
     }
 
     var body: some View {
-        ZStack {
-            if isZoomed {
-                Circle()
-                    .fill(Color.black.opacity(0.85))
-                    .overlay(
-                        Circle()
-                            .strokeBorder(OwLensTheme.accent, lineWidth: 1.5)
-                    )
-                    .shadow(color: OwLensTheme.accent.opacity(0.4), radius: 3)
-
-                Text(labelText)
-                    .font(.appMono(.bold, size: 9))
-                    .foregroundColor(OwLensTheme.accent)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            } else if isSelected {
-                Circle()
-                    .fill(Color.white.opacity(0.24))
-                    .overlay(
-                        Circle()
-                            .strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
-                    )
-
-                Text(labelText)
-                    .font(.appFont(.bold, size: 11))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-            } else {
-                Circle()
-                    .fill(OwLensTheme.glassBase)
-                    .overlay(
-                        Circle()
-                            .strokeBorder(OwLensTheme.glassBorder, lineWidth: 0.5)
-                    )
-
-                Text(labelText)
-                    .font(.appFont(.medium, size: 11))
-                    .foregroundColor(OwLensTheme.textSecondary)
-                    .lineLimit(1)
+        Text(labelText)
+            .font(isZoomed ? .appMono(.bold, size: 9) : .appFont(isSelected ? .bold : .medium, size: 11))
+            .foregroundColor(isSelected ? .white : OwLensTheme.textSecondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .frame(width: 32, height: 32)
+            .glassCircle(selected: isSelected)
+            .overlay {
+                if isSelected {
+                    Circle().strokeBorder(.white.opacity(isZoomed ? 0.9 : 0.5), lineWidth: isZoomed ? 1.5 : 0.8)
+                        .allowsHitTesting(false)
+                }
             }
-        }
-        .frame(width: 32, height: 32)
-        .contentShape(Circle())
+            .contentShape(Circle())
         .gesture(lensGesture)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(labelText) \(lens.name)")
@@ -2122,7 +2025,7 @@ private struct AudioDeckTile: View {
                 HStack(spacing: 3) {
                     Text("AUDIO")
                         .font(.appMono(.medium, size: 7))
-                        .foregroundColor(isSelected ? .black.opacity(0.50) : OwLensTheme.textMuted)
+                        .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.50) : OwLensTheme.textMuted)
                     if !isMuted {
                         Circle()
                             .fill(audioMonitor.level > 0.85 ? OwLensTheme.audioPeak : (audioMonitor.level > 0.60 ? OwLensTheme.audioWarning : OwLensTheme.audioNominal))
@@ -2132,14 +2035,14 @@ private struct AudioDeckTile: View {
 
                 Text(micShortName)
                     .font(.appMono(.semiBold, size: 12))
-                    .foregroundColor(isSelected ? .black : (isDisabled ? OwLensTheme.textDisabled : OwLensTheme.textPrimary))
+                    .foregroundColor(isSelected ? OwLensTheme.selectedInk : (isDisabled ? OwLensTheme.textDisabled : OwLensTheme.textPrimary))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
 
                 if isMuted {
                     Text("MUTED")
                         .font(.appMono(.regular, size: 7))
-                        .foregroundColor(isSelected ? .black.opacity(0.40) : OwLensTheme.textMuted)
+                        .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.40) : OwLensTheme.textMuted)
                 } else {
                     // Mini live VU meter bar
                     GeometryReader { geo in
@@ -2169,14 +2072,7 @@ private struct AudioDeckTile: View {
                 }
             }
             .frame(width: 72, height: 44)
-            .background(
-                RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                    .fill(isSelected ? OwLensTheme.glassActive : (isDisabled ? OwLensTheme.glassBase.opacity(0.3) : OwLensTheme.glassBaseHeavy))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: OwLensTheme.radiusCard, style: .continuous)
-                    .strokeBorder(isSelected ? Color.clear : OwLensTheme.glassBorder, lineWidth: 0.5)
-            )
+            .glassDeckTile(selected: isSelected, disabled: isDisabled)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

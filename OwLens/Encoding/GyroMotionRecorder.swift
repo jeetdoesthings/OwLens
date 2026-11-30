@@ -114,7 +114,8 @@ public final class GyroMotionRecorder: @unchecked Sendable {
         defer { lock.unlock() }
         guard isRecording else { return }
 
-        let elapsedMs = max(0, (motion.timestamp - startHostTime) * 1000.0)
+        let elapsedMs = (motion.timestamp - startHostTime) * 1000.0
+        guard elapsedMs >= 0 else { return }
 
         // Raw gyro rotation rate in rad/s from CMMotionManager
         let rx = motion.rotationRate.x
@@ -194,21 +195,41 @@ public final class GyroMotionRecorder: @unchecked Sendable {
     }
 
     /// Returns all motion samples up to elapsedSeconds that have not yet been drained for the timed metadata track.
-    public func drainSamples(upToElapsedSeconds: Double) -> [MotionSample] {
+    public func pendingSamples(upToElapsedSeconds: Double) -> [MotionSample] {
         lock.lock()
         defer { lock.unlock() }
         let targetMs = upToElapsedSeconds * 1000.0
         var ready: [MotionSample] = []
-        while drainedIndex < samples.count {
-            let s = samples[drainedIndex]
+        var index = drainedIndex
+        while index < samples.count {
+            let s = samples[index]
             if s.timeMs <= targetMs {
                 ready.append(s)
-                drainedIndex += 1
+                index += 1
             } else {
                 break
             }
         }
         return ready
+    }
+
+    /// Advance only after the writer actually accepts a sample.
+    public func acknowledgeSample() {
+        lock.lock()
+        defer { lock.unlock() }
+        drainedIndex = min(drainedIndex + 1, samples.count)
+    }
+
+    /// Stop sampling and retain the video-aligned data until export.
+    public func finishSampling(upToElapsedSeconds: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        isRecording = false
+        motionManager.stopDeviceMotionUpdates()
+        if let firstTrailing = samples.firstIndex(where: { $0.timeMs >= upToElapsedSeconds * 1000 }) {
+            samples.removeSubrange(firstTrailing...)
+        }
+        drainedIndex = min(drainedIndex, samples.count)
     }
 
     /// Retrieve the closest motion sample for the current video frame.
@@ -277,8 +298,10 @@ public final class GyroMotionRecorder: @unchecked Sendable {
         let gcsvName = (videoFileName as NSString).deletingPathExtension + ".gcsv"
         let primaryTargetURL = gyroFolder.appendingPathComponent(gcsvName)
 
+        var savedPrimary = false
         do {
             try data.write(to: primaryTargetURL, options: .atomic)
+            savedPrimary = true
             print("[GyroMotionRecorder] Saved .gcsv to Files app: \(primaryTargetURL.path)")
         } catch {
             print("[GyroMotionRecorder] Failed to save .gcsv to primary folder: \(error)")
@@ -300,7 +323,7 @@ public final class GyroMotionRecorder: @unchecked Sendable {
             }
         }
 
-        return primaryTargetURL
+        return savedPrimary ? primaryTargetURL : nil
     }
 
     /// Stop motion updates and release memory buffer.

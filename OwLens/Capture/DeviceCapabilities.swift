@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import VideoToolbox
 
 #if canImport(Darwin)
 import Darwin
@@ -60,8 +61,40 @@ enum VideoCodecOption: String, CaseIterable, Identifiable {
     /// Detect ProRes from the actual hardware encoder, then verify the exact
     /// 1080p writer configuration. Model-name heuristics and `canAdd` alone
     /// have both produced false positives on some devices.
-    static let isProResSupported: Bool = {
+    private static func supportsProRes(_ codec: VideoCodecOption, type: CMVideoCodecType) -> Bool {
         guard #available(iOS 15.0, *) else { return false }
+        var specification: CFDictionary?
+        if #available(iOS 17.4, *) {
+            specification = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true] as CFDictionary
+        } else {
+            // Older iOS lacks the required-hardware session option. Only reject
+            // an explicitly software-only encoder; some entries omit this flag.
+            var encoderList: CFArray?
+            if VTCopyVideoEncoderList(nil, &encoderList) == noErr,
+               let entries = encoderList as? [[String: Any]] {
+                let matching = entries.filter {
+                    ($0[kVTVideoEncoderList_CodecType as String] as? NSNumber)?.uint32Value == type
+                }
+                if !matching.isEmpty,
+                   matching.allSatisfy({ ($0[kVTVideoEncoderList_IsHardwareAccelerated as String] as? Bool) == false }) {
+                    return false
+                }
+            }
+        }
+        var compressionSession: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: nil, width: 1920, height: 1080, codecType: type,
+            encoderSpecification: specification,
+            imageBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+            ] as CFDictionary,
+            compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
+            compressionSessionOut: &compressionSession
+        )
+        guard status == noErr, let compressionSession else { return false }
+        let prepared = VTCompressionSessionPrepareToEncodeFrames(compressionSession) == noErr
+        VTCompressionSessionInvalidate(compressionSession)
+        guard prepared else { return false }
         // AVAssetWriter must be given a writable file URL; "/dev/null" makes the initializer
         // fail on iOS and silently disables ProRes for every device. Use a unique temp file.
         let probeURL = FileManager.default.temporaryDirectory
@@ -69,20 +102,21 @@ enum VideoCodecOption: String, CaseIterable, Identifiable {
         defer { try? FileManager.default.removeItem(at: probeURL) }
         guard let writer = try? AVAssetWriter(outputURL: probeURL, fileType: .mov) else { return false }
         let testInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.proRes422,
+            AVVideoCodecKey: codec.avCodecType,
             AVVideoWidthKey: 1920,
             AVVideoHeightKey: 1080
         ])
         return writer.canAdd(testInput)
+    }
+
+    static let availableCases: [VideoCodecOption] = {
+        var codecs: [VideoCodecOption] = [.hevc]
+        if supportsProRes(.proRes422, type: kCMVideoCodecType_AppleProRes422) { codecs.append(.proRes422) }
+        if supportsProRes(.proRes422HQ, type: kCMVideoCodecType_AppleProRes422HQ) { codecs.append(.proRes422HQ) }
+        return codecs
     }()
 
-    static var availableCases: [VideoCodecOption] {
-        if isProResSupported {
-            return [.hevc, .proRes422, .proRes422HQ]
-        } else {
-            return [.hevc]
-        }
-    }
+    static var isProResSupported: Bool { availableCases.count > 1 }
 }
 
 // MARK: - LSCCoefficients
@@ -788,35 +822,13 @@ struct DeviceCapabilities: Sendable {
         let tier = chipTier(for: machine)
         let marketing = marketingName(for: machine)
         let (supportsRAW, bayerFormats) = probeBayerRAWSupport()
-        let verified = supportsRAW && (machine.hasPrefix("iPhone") || machine.hasPrefix("iPad") || verifiedDeviceIDs.contains(machine))
+        let verified = supportsRAW && verifiedDeviceIDs.contains(machine)
 
         let cfaOverride = bayerOverrideTable[machine]
 
-        let recFPS: CaptureFrameRate
-        let recFormat: RecordingFormat
-        let recBitrate: BitratePreset
-        switch tier {
-        case .a12a13:
-            recFPS = .fps24
-            recFormat = .openGate
-            recBitrate = .mbps150
-        case .a14:
-            recFPS = .fps24
-            recFormat = .openGate
-            recBitrate = .mbps150
-        case .a15:
-            recFPS = .fps24
-            recFormat = .openGate
-            recBitrate = .mbps150
-        case .a16Plus:
-            recFPS = .fps24
-            recFormat = .openGate
-            recBitrate = .mbps150
-        case .unknown:
-            recFPS = .fps24
-            recFormat = .openGate
-            recBitrate = .mbps150
-        }
+        let recFPS = CaptureFrameRate.fps24
+        let recFormat = RecordingFormat.openGate
+        let recBitrate = recFormat.suggestedBitratePreset
 
         let formatsDesc = bayerFormats.map { fourCCString($0) }.joined(separator: ", ")
         let summary = """
@@ -1120,17 +1132,27 @@ struct DeviceCapabilities: Sendable {
 
     /// Lightweight session to query Bayer RAW without starting capture.
     private static func probeBayerRAWSupport() -> (Bool, [OSType]) {
+        let lenses = CaptureController.discoverBackLenses().sorted {
+            CaptureController.singleLensSortKey($0.deviceType) < CaptureController.singleLensSortKey($1.deviceType)
+        }
+        for lens in lenses {
+            guard let camera = CaptureController.requireSingleLensDevice(uniqueID: lens.uniqueID) else { continue }
+            let formats = probeBayerRAW(on: camera)
+            if !formats.isEmpty { return (true, formats) }
+        }
+        return (false, [])
+    }
+
+    private static func probeBayerRAW(on camera: AVCaptureDevice) -> [OSType] {
         let session = AVCaptureSession()
         session.beginConfiguration()
         session.sessionPreset = .photo
-        // Single-lens wide only — never dual/triple virtual multi-cam for RAW probe
-        guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-              !camera.isVirtualDevice,
-              camera.deviceType == .builtInWideAngleCamera,
+        guard !camera.isVirtualDevice,
+              CaptureController.isAllowedSingleLens(camera.deviceType),
               let input = try? AVCaptureDeviceInput(device: camera),
               session.canAddInput(input) else {
             session.commitConfiguration()
-            return (false, [])
+            return []
         }
         print("[DeviceCapabilities] RAW probe camera type=\(camera.deviceType.rawValue) virtual=\(camera.isVirtualDevice)")
         print("[DeviceCapabilities] RAW probe sensor resolution=\(camera.activeFormat.formatDescription) dimensions=\(CMVideoFormatDescriptionGetDimensions(camera.activeFormat.formatDescription))")
@@ -1139,7 +1161,7 @@ struct DeviceCapabilities: Sendable {
         let photoOutput = AVCapturePhotoOutput()
         guard session.canAddOutput(photoOutput) else {
             session.commitConfiguration()
-            return (false, [])
+            return []
         }
         session.addOutput(photoOutput)
         session.commitConfiguration()
@@ -1157,7 +1179,7 @@ struct DeviceCapabilities: Sendable {
         // There is no multi-resolution RAW option — binning must be done in post (Metal binBayerCFA).
         print("[DeviceCapabilities] RAW probe: \(bayer.count) bayer format(s), single resolution only (sensor native)")
 
-        return (!bayer.isEmpty, bayer)
+        return bayer
     }
 
     // MARK: - CFA resolution helper

@@ -7,10 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		0278092DFE170A885C0EC75D /* NormalVideoPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D4E655A54FE1B14EE06FF2E /* NormalVideoPreviewView.swift */; };
+		F1A000010000000000000001 /* OwLensWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A000020000000000000001; };
+		F1A000010000000000000002 /* OwLensWidget.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = F1A000020000000000000002; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, CodeSignOnCopy,); }; };
+		F0A000010000000000000001 /* OwLensRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0A000020000000000000001 /* OwLensRegressionTests.swift */; };
 		03C03B70F14692D73BF263BD /* LogCurve.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DE1BF5BD7BDE0FFB3605E77 /* LogCurve.swift */; };
 		17ED19DCA78B30F1B5C30ACB /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 070DE3C47C71365BC53040EE /* Assets.xcassets */; };
-		26C32D090FAA98D32A6A344E /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1CC0C26A24F5131659B8690 /* ContentView.swift */; };
 		32637B18CCC58D60E803240A /* VideoWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3021592CCD8622440C6506A /* VideoWriter.swift */; };
 		36FBD3B798C067C2942CB6C4 /* CameraPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87AA3A4F048EE256E863F264 /* CameraPreviewView.swift */; };
 		439B34B417D9020481B1B0E8 /* CameraViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6650C752EA6911F1F234F679 /* CameraViewModel.swift */; };
@@ -33,7 +34,41 @@
 		FA99A71A56D13A8905D06872 /* RecordingSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D83D18912845DAB7164C62D /* RecordingSettings.swift */; };
 /* End PBXBuildFile section */
 
+/* Begin PBXContainerItemProxy section */
+		F1A000030000000000000001 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 4B3752CE72DDCE03E844E92D;
+			proxyType = 1;
+			remoteGlobalIDString = F1A000050000000000000001;
+			remoteInfo = OwLensWidget;
+		};
+		F0A000030000000000000001 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 4B3752CE72DDCE03E844E92D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 31260F3EB779569B78DC48B6;
+			remoteInfo = OwLens;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		F1A0000A0000000000000001 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (F1A000010000000000000002,);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
+		F1A000020000000000000001 /* OwLensWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OwLensWidget.swift; sourceTree = "<group>"; };
+		F1A000020000000000000002 /* OwLensWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = OwLensWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		F1A000020000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		F0A000020000000000000001 /* OwLensRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OwLensRegressionTests.swift; sourceTree = "<group>"; };
+		F0A000020000000000000002 /* OwLensTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = OwLensTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		070DE3C47C71365BC53040EE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		07E8AF4E5950154F03CB942E /* ScopesOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScopesOverlay.swift; sourceTree = "<group>"; };
 		0B6995D9D7490CA5AC49154E /* RawFrameBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RawFrameBuffer.swift; sourceTree = "<group>"; };
@@ -44,12 +79,10 @@
 		380C24086C404D00F196D3EF /* LevelMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LevelMonitor.swift; sourceTree = "<group>"; };
 		3D83D18912845DAB7164C62D /* RecordingSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingSettings.swift; sourceTree = "<group>"; };
 		6650C752EA6911F1F234F679 /* CameraViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraViewModel.swift; sourceTree = "<group>"; };
-		6D4E655A54FE1B14EE06FF2E /* NormalVideoPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NormalVideoPreviewView.swift; sourceTree = "<group>"; };
 		79A87D4FD4181D15AF01133A /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
 		87AA3A4F048EE256E863F264 /* CameraPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraPreviewView.swift; sourceTree = "<group>"; };
 		886AF194AE7DBF98FBA3A3B6 /* CaptureController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureController.swift; sourceTree = "<group>"; };
 		8BE4DD470C3C760B3483647C /* MetalPipelineSyntheticTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalPipelineSyntheticTests.swift; sourceTree = "<group>"; };
-		A1CC0C26A24F5131659B8690 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		A554E8A0A0080DCEE9A9F97E /* OwLens.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OwLens.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B787E965A9BE33E34BB992CA /* ExposureStops.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExposureStops.swift; sourceTree = "<group>"; };
 		BE3A5DA21D761DE0620AC086 /* MetalPipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalPipeline.swift; sourceTree = "<group>"; };
@@ -115,6 +148,8 @@
 			isa = PBXGroup;
 			children = (
 				69A365D8D3C247EF18DF5D52 /* OwLens */,
+				F0A000040000000000000001 /* OwLensTests */,
+				F1A000040000000000000001 /* OwLensWidget */,
 				FD31D19E2BBAA732820C589F /* Products */,
 			);
 			sourceTree = "<group>";
@@ -136,12 +171,10 @@
 			children = (
 				87AA3A4F048EE256E863F264 /* CameraPreviewView.swift */,
 				6650C752EA6911F1F234F679 /* CameraViewModel.swift */,
-				A1CC0C26A24F5131659B8690 /* ContentView.swift */,
 				D3D3C76FE38C04980C86CE21 /* ControlsView.swift */,
 				B787E965A9BE33E34BB992CA /* ExposureStops.swift */,
 				2FC964DA32433A5B8E2B9587 /* GridLevelOverlay.swift */,
 				380C24086C404D00F196D3EF /* LevelMonitor.swift */,
-				6D4E655A54FE1B14EE06FF2E /* NormalVideoPreviewView.swift */,
 				2157A07495F61EC585776DE1 /* OwLensTheme.swift */,
 				3D83D18912845DAB7164C62D /* RecordingSettings.swift */,
 				07E8AF4E5950154F03CB942E /* ScopesOverlay.swift */,
@@ -153,23 +186,61 @@
 			isa = PBXGroup;
 			children = (
 				A554E8A0A0080DCEE9A9F97E /* OwLens.app */,
+				F0A000020000000000000002 /* OwLensTests.xctest */,
+				F1A000020000000000000002 /* OwLensWidget.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
 		};
+		F0A000040000000000000001 /* OwLensTests */ = {
+			isa = PBXGroup;
+			children = (F0A000020000000000000001 /* OwLensRegressionTests.swift */,);
+			path = OwLensTests;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
+		F1A000040000000000000001 /* OwLensWidget */ = {
+			isa = PBXGroup;
+			children = (F1A000020000000000000001, F1A000020000000000000003,);
+			path = OwLensWidget;
+			sourceTree = "<group>";
+		};
 
 /* Begin PBXNativeTarget section */
+		F1A000050000000000000001 /* OwLensWidget */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F1A000060000000000000001;
+			buildPhases = (F1A000070000000000000001,);
+			buildRules = ();
+			dependencies = ();
+			name = OwLensWidget;
+			productName = OwLensWidget;
+			productReference = F1A000020000000000000002;
+			productType = "com.apple.product-type.app-extension";
+		};
+		F0A000050000000000000001 /* OwLensTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F0A000060000000000000001;
+			buildPhases = (F0A000070000000000000001,);
+			buildRules = ();
+			dependencies = (F0A000080000000000000001,);
+			name = OwLensTests;
+			productName = OwLensTests;
+			productReference = F0A000020000000000000002 /* OwLensTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 		31260F3EB779569B78DC48B6 /* OwLens */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 99330933F7A9ED963B31C0F1 /* Build configuration list for PBXNativeTarget "OwLens" */;
 			buildPhases = (
 				A305CE09CF5347B14E046685 /* Sources */,
 				2F4B055B7B244C39DECD37E7 /* Resources */,
+				F1A0000A0000000000000001 /* Embed App Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				F1A000080000000000000001,
 			);
 			name = OwLens;
 			packageProductDependencies = (
@@ -190,6 +261,9 @@
 					31260F3EB779569B78DC48B6 = {
 						ProvisioningStyle = Automatic;
 					};
+					F0A000050000000000000001 = {
+						TestTargetID = 31260F3EB779569B78DC48B6;
+					};
 				};
 			};
 			buildConfigurationList = F119E99F36AD032FD6C46B59 /* Build configuration list for PBXProject "OwLens" */;
@@ -207,6 +281,8 @@
 			projectRoot = "";
 			targets = (
 				31260F3EB779569B78DC48B6 /* OwLens */,
+				F0A000050000000000000001 /* OwLensTests */,
+				F1A000050000000000000001 /* OwLensWidget */,
 			);
 		};
 /* End PBXProject section */
@@ -224,6 +300,18 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		F1A000070000000000000001 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (F1A000010000000000000001,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F0A000070000000000000001 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (F0A000010000000000000001 /* OwLensRegressionTests.swift in Sources */,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		A305CE09CF5347B14E046685 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -231,7 +319,6 @@
 				36FBD3B798C067C2942CB6C4 /* CameraPreviewView.swift in Sources */,
 				439B34B417D9020481B1B0E8 /* CameraViewModel.swift in Sources */,
 				AA365B708AF821ED328A9F0E /* CaptureController.swift in Sources */,
-				26C32D090FAA98D32A6A344E /* ContentView.swift in Sources */,
 				866DC1A24BC584820F94AE7F /* ControlsView.swift in Sources */,
 				8C988410AA04A1AC71E24C50 /* Debayer.metal in Sources */,
 				D8846897A8299E234D957B07 /* DeviceCapabilities.swift in Sources */,
@@ -241,7 +328,6 @@
 				03C03B70F14692D73BF263BD /* LogCurve.swift in Sources */,
 				6230A060485520C519CE76DE /* MetalPipeline.swift in Sources */,
 				A6CE544628DFD68B67A42911 /* MetalPipelineSyntheticTests.swift in Sources */,
-				0278092DFE170A885C0EC75D /* NormalVideoPreviewView.swift in Sources */,
 				CFC4A66803E3722EA3895818 /* OwLensApp.swift in Sources */,
 				495A9097D5C11B2FBD5C2A70 /* OwLensTheme.swift in Sources */,
 				F8C468F1CB4E9D60832D79A4 /* RawFrameBuffer.swift in Sources */,
@@ -255,7 +341,70 @@
 		};
 /* End PBXSourcesBuildPhase section */
 
+/* Begin PBXTargetDependency section */
+		F1A000080000000000000001 = {
+			isa = PBXTargetDependency;
+			target = F1A000050000000000000001;
+			targetProxy = F1A000030000000000000001;
+		};
+		F0A000080000000000000001 = {
+			isa = PBXTargetDependency;
+			target = 31260F3EB779569B78DC48B6 /* OwLens */;
+			targetProxy = F0A000030000000000000001;
+		};
+/* End PBXTargetDependency section */
+
 /* Begin XCBuildConfiguration section */
+		F1A000090000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = OwLensWidget/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = com.owlens.app.widget;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks",);
+			};
+			name = Debug;
+		};
+		F1A000090000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = OwLensWidget/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = com.owlens.app.widget;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks",);
+			};
+			name = Release;
+		};
+		F0A000090000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.owlens.app.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/OwLens.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/OwLens";
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@loader_path/Frameworks",);
+			};
+			name = Debug;
+		};
+		F0A000090000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.owlens.app.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/OwLens.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/OwLens";
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@loader_path/Frameworks",);
+			};
+			name = Release;
+		};
 		A396151074ABCD2FF339ED85 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -331,6 +480,8 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 2.2.0;
+				CURRENT_PROJECT_VERSION = 34;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -413,6 +564,8 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 2.2.0;
+				CURRENT_PROJECT_VERSION = 34;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -428,6 +581,18 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		F1A000060000000000000001 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (F1A000090000000000000001, F1A000090000000000000002,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F0A000060000000000000001 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (F0A000090000000000000001, F0A000090000000000000002,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 		99330933F7A9ED963B31C0F1 /* Build configuration list for PBXNativeTarget "OwLens" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
