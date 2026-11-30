@@ -4,7 +4,13 @@
 
 🦉 **OwLens** is a native iOS cinema camera that captures Bayer RAW still frames and processes them on the GPU into grading-friendly 10-bit Log video, with manual camera controls.
 
-## What's new in v2.2.0
+## What's new in v2.2.1
+
+- Phase-preserving ultra-wide capture scheduling and a modest increase in outstanding RAW capture requests on iPhone 12 Pro.
+- Local per-recording performance diagnostics for capture, buffer copies, GPU processing, encoder backpressure and held frames. The latest report is stored in the app cache; no diagnostic data is uploaded.
+- Physical-device investigation of ultra-wide Bayer RAW throughput: retained the 24 Hz sensor cadence and original photo preset after alternative configurations failed to improve capture.
+
+## Highlights from v2.2.0
 
 - Native Liquid Glass controls on iOS 26 and later, with a material fallback on older iOS versions.
 - A circular, logo-only Lock Screen widget for launching OwLens.
@@ -44,7 +50,7 @@ Choose your timeline working space or Rec.709 / Gamma 2.4 for delivery. S-Log3 i
 
 ## Performance and compatibility
 
-OwLens requires a physical device with Bayer RAW still capture support. The RAW still API does not guarantee 24 unique frames per second, particularly on older devices or the ultra-wide lens. The encoded timeline remains 24 fps; repeated frames are not new sensor exposures. This release improves scheduling and processing, but sustained throughput, audio synchronization, and Gyroflow compatibility require physical-device validation.
+OwLens requires a physical device with Bayer RAW still capture support. The RAW still API does not guarantee 24 unique frames per second, particularly on older devices or the ultra-wide lens. The encoded timeline remains 24 fps; repeated frames are not new sensor exposures. On the tested iPhone 12 Pro, the ultra-wide lens delivered approximately 17–18 unique fps at 24 Hz sensor timing in full-resolution Bayer RAW, with no downstream frame drops in the measured clips. Increasing sensor timing to 30 Hz reduced throughput to about 15 fps. Twenty-three manually selected candidate camera formats did not expose Bayer RAW in the tested configuration, including binned modes. The original photo preset remains necessary in this test. These results do not establish a universal hardware limit or guarantee performance on other devices. Sustained throughput, perceptual audio synchronization and Gyroflow compatibility require further physical-device validation.
 
 ---
 

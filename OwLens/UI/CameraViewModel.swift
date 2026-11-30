@@ -2094,13 +2094,36 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         let gpuStats = processLock.withLock {
             activeRecordingSessionID = 0
             let mean = gpuMilliseconds / Double(max(1, gpuFrameCount))
-            return "gpuFrames=\(gpuFrameCount) gpuFailures=\(gpuFrameFailures) gpuMsMean=\(mean) gpuMsMax=\(gpuMaxMilliseconds) writerQueueDrops=\(writerQueueDrops)"
+            return [
+                "gpuFrames": String(gpuFrameCount), "gpuFailures": String(gpuFrameFailures),
+                "gpuMsMean": String(mean), "gpuMsMax": String(gpuMaxMilliseconds),
+                "writerQueueDrops": String(writerQueueDrops)
+            ]
         }
         let count = Int(frameIndex)
         let rawDrops = frameBuffer.droppedCount(forRecordingSessionID: recordingID)
+        let captureStats = captureController.recordingPerformanceSummary()
         print("[CameraViewModel] Recording stopped frames=\(count) queueDrops=\(rawDrops) \(gpuStats)")
         let recordedCodec = videoWriter.activeCodec
         videoWriter.finish { [self] url, error in
+            // Local, bounded diagnostic: replace the previous report, never
+            // modify or add metadata to the user's recorded movie.
+            let report: [String: Any] = [
+                "file": url?.lastPathComponent ?? "",
+                "capture": captureStats,
+                "processing": gpuStats,
+                "rawQueueDrops": rawDrops,
+                "writer": videoWriter.recordingPerformanceSummary(),
+                "error": error?.localizedDescription ?? ""
+            ]
+            do {
+                let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+                let directory = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
+                                                             appropriateFor: nil, create: true)
+                try data.write(to: directory.appendingPathComponent("OwLens-performance.json"), options: .atomic)
+            } catch {
+                print("[CameraViewModel] Performance report failed: \(error)")
+            }
             processQueue.async { [weak self] in
                 self?.metalPipeline?.trimMemory()
             }

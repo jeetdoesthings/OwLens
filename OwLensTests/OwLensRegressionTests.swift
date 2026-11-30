@@ -4,6 +4,19 @@ import XCTest
 @testable import OwLens
 
 final class OwLensRegressionTests: XCTestCase {
+    func testUltraWideCapturePhaseDoesNotAccumulateSmallDelays() {
+        let period: UInt64 = 40_000_000
+        let start: UInt64 = 1_000_000_000
+        let late = CaptureController.nextCaptureDeadline(previous: start, submitted: start + 2_000_000, interval: period)
+        XCTAssertEqual(late.phase, start + period)
+        XCTAssertEqual(late.deadline, start + period)
+        let busy = CaptureController.nextCaptureDeadline(previous: start, submitted: start + 20_000_000, interval: period)
+        XCTAssertEqual(busy.phase, start + period)
+        XCTAssertEqual(busy.deadline, start + 50_000_000)
+        let stalled = CaptureController.nextCaptureDeadline(previous: start, submitted: start + 100_000_000, interval: period)
+        XCTAssertEqual(stalled.deadline, start + 140_000_000)
+    }
+
     func testLogCurvesAndColorMatrices() {
         XCTAssertTrue(MetalPipeline.runAppleLog2AccuracyTest())
         XCTAssertTrue(MetalPipeline.runColorMatrixValidationTest())

@@ -52,6 +52,7 @@ final class VideoWriter: @unchecked Sendable {
     var isRecording = false
     private(set) var droppedFrames: Int = 0
     private var backpressureEvents = 0
+    private var slotCollisionDrops = 0
     private var audioDrops = 0
     private let maxRecoverableGapSlots: Int64 = 48
 
@@ -67,6 +68,23 @@ final class VideoWriter: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return hasStartedSession ? Double(frameCount) / targetFPS : 0
+    }
+
+    func recordingPerformanceSummary() -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        let duration = Double(frameCount) / targetFPS
+        return [
+            "timelineFrames": String(frameCount),
+            "uniqueFrames": String(realFrameCount),
+            "heldFrames": String(frameCount - realFrameCount),
+            "uniqueFPS": String(duration > 0 ? Double(realFrameCount) / duration : 0),
+            "durationSeconds": String(duration),
+            "writerDrops": String(droppedFrames),
+            "slotCollisionDrops": String(slotCollisionDrops),
+            "backpressureEvents": String(backpressureEvents),
+            "audioDrops": String(audioDrops)
+        ]
     }
 
     func start(
@@ -293,6 +311,7 @@ final class VideoWriter: @unchecked Sendable {
         self.lastWrittenSlot = -1
         self.droppedFrames = 0
         self.backpressureEvents = 0
+        self.slotCollisionDrops = 0
         self.audioDrops = 0
         self.sessionStartTime = .invalid
         self.lastVideoPTS = .invalid
@@ -531,6 +550,7 @@ final class VideoWriter: @unchecked Sendable {
         // Drop it so subsequent frames are NEVER shifted forward in time.
         if targetSlot <= lastWrittenSlot {
             droppedFrames += 1
+            slotCollisionDrops += 1
             return false
         }
         // Don't lock the writer into an unbounded duplicate-frame catch-up

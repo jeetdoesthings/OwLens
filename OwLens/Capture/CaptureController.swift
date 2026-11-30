@@ -59,6 +59,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     // captureQueue owns the next deadline. The pending tick is protected by
     // captureLock so a delegate can wake a waiting ultra-wide request once.
     private var nextUltraWideCaptureAt: DispatchTime = .now()
+    private var ultraWidePhaseDeadline: DispatchTime = .now()
     private var pendingSlotWakeTick: UInt64?
     private let captureQueue = DispatchQueue(label: "raw.capture.queue", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "raw.audio.queue", qos: .userInitiated)
@@ -73,6 +74,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         var iso: Float
         var exposureDuration: Double
         var gains: AVCaptureDevice.WhiteBalanceGains
+        let submittedHostTime: CFTimeInterval
     }
     private var shotStates: [Int64: ShotState] = [:]
     private var isConfigured = false
@@ -95,9 +97,30 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private var activeCaptureIDs: Set<Int64> = []
     private var recordingCaptureRequests = 0
     private var recordingSensorBusyTicks = 0
+    private var recordingSensorLimit = 0
+    private var recordingPeakSensorRequests = 0
+    private var recordingReadinessAttempts: [Int: Int] = [:]
+    private var recordingReadinessSubmissions: [Int: Int] = [:]
+    private var recordingSensorReleaseCount = 0
+    private var recordingSensorReleaseMs = 0.0
+    private var recordingSensorReleaseMaxMs = 0.0
+    private var recordingFinishErrors = 0
     private var recordingISPBusyTicks = 0
     private var recordingRecoveredTicks = 0
     private var recordingRawFrames = 0
+    private var recordingPhotoCallbacks = 0
+    private var recordingPhotoErrors = 0
+    private var recordingCopyFailures = 0
+    private var firstRequestHostTime: Double?
+    private var lastRequestHostTime: Double?
+    private var firstPhotoTimestamp = CMTime.invalid
+    private var lastPhotoTimestamp = CMTime.invalid
+    private var recordingLensName = ""
+    private var recordingRawWidth = 0
+    private var recordingRawHeight = 0
+    private var recordingLastExposureSeconds = 0.0
+    private var recordingVideoMinDuration = 0.0
+    private var recordingVideoMaxDuration = 0.0
     private var recordingCopyMilliseconds = 0.0
     private var recordingMaxCopyMilliseconds = 0.0
     private var recordingMetadataMilliseconds = 0.0
@@ -1481,9 +1504,30 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             if recording {
                 recordingCaptureRequests = 0
                 recordingSensorBusyTicks = 0
+                recordingSensorLimit = 0
+                recordingPeakSensorRequests = 0
+                recordingReadinessAttempts.removeAll(keepingCapacity: true)
+                recordingReadinessSubmissions.removeAll(keepingCapacity: true)
+                recordingSensorReleaseCount = 0
+                recordingSensorReleaseMs = 0
+                recordingSensorReleaseMaxMs = 0
+                recordingFinishErrors = 0
                 recordingISPBusyTicks = 0
                 recordingRecoveredTicks = 0
                 recordingRawFrames = 0
+                recordingPhotoCallbacks = 0
+                recordingPhotoErrors = 0
+                recordingCopyFailures = 0
+                firstRequestHostTime = nil
+                lastRequestHostTime = nil
+                firstPhotoTimestamp = .invalid
+                lastPhotoTimestamp = .invalid
+                recordingLensName = ""
+                recordingRawWidth = 0
+                recordingRawHeight = 0
+                recordingLastExposureSeconds = 0
+                recordingVideoMinDuration = 0
+                recordingVideoMaxDuration = 0
                 recordingCopyMilliseconds = 0
                 recordingMaxCopyMilliseconds = 0
                 recordingMetadataMilliseconds = 0
@@ -1507,6 +1551,62 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Read after the recording tail has drained, not at the stop-button tap.
+    func recordingPerformanceSummary() -> [String: String] {
+        captureLock.withLock {
+            let duration = CMTimeSubtract(lastPhotoTimestamp, firstPhotoTimestamp).seconds
+            let sensorFPS = duration.isFinite && duration > 0
+                ? Double(max(0, recordingPhotoCallbacks - 1)) / duration : 0
+            let requestDuration = (lastRequestHostTime ?? 0) - (firstRequestHostTime ?? 0)
+            let requestFPS = requestDuration > 0
+                ? Double(max(0, recordingCaptureRequests - 1)) / requestDuration : 0
+            return [
+                "lens": recordingLensName,
+                "rawWidth": String(recordingRawWidth), "rawHeight": String(recordingRawHeight),
+                "requested": String(recordingCaptureRequests), "requestFPS": String(requestFPS),
+                "photoCallbacks": String(recordingPhotoCallbacks), "sensorFPS": String(sensorFPS),
+                "photoErrors": String(recordingPhotoErrors), "copyFailures": String(recordingCopyFailures),
+                "rawDelivered": String(recordingRawFrames),
+                "sensorBusyTicks": String(recordingSensorBusyTicks), "ispBusyTicks": String(recordingISPBusyTicks),
+                "sensorRequestLimit": String(recordingSensorLimit),
+                "peakSensorRequests": String(recordingPeakSensorRequests),
+                "readinessAttempts": Self.readinessSummary(recordingReadinessAttempts),
+                "readinessSubmissions": Self.readinessSummary(recordingReadinessSubmissions),
+                "meanSensorReleaseMs": String(recordingSensorReleaseMs / Double(max(1, recordingSensorReleaseCount))),
+                "maxSensorReleaseMs": String(recordingSensorReleaseMaxMs),
+                "sensorReleaseCount": String(recordingSensorReleaseCount),
+                "finishErrors": String(recordingFinishErrors),
+                "recoveredTicks": String(recordingRecoveredTicks), "exposureGaps": String(recordingExposureGaps),
+                "meanCopyMs": String(recordingCopyMilliseconds / Double(max(1, recordingRawFrames))),
+                "maxCopyMs": String(recordingMaxCopyMilliseconds),
+                "meanMetadataMs": String(recordingMetadataMilliseconds / Double(max(1, recordingRawFrames))),
+                "exposureSeconds": String(recordingLastExposureSeconds),
+                "activeVideoMinFrameDuration": String(recordingVideoMinDuration),
+                "activeVideoMaxFrameDuration": String(recordingVideoMaxDuration)
+            ]
+        }
+    }
+
+    private static func readinessSummary(_ counts: [Int: Int]) -> String {
+        let names = ["sessionNotRunning", "ready", "notReadyMomentarily", "waitingForCapture", "waitingForProcessing"]
+        return counts.keys.sorted().map { key in
+            let label = names.indices.contains(key) ? names[key] : "unknown(\(key))"
+            return "\(label)=\(counts[key, default: 0])"
+        }.joined(separator: ", ")
+    }
+
+    /// Keep the nominal 24 Hz phase when a request runs slightly late, without
+    /// issuing a burst of back-to-back requests after a long stall.
+    static func nextCaptureDeadline(previous: UInt64, submitted: UInt64,
+                                    interval: UInt64) -> (phase: UInt64, deadline: UInt64) {
+        guard interval > 0 else { return (submitted, submitted) }
+        let nominal = previous + interval
+        // A delay longer than a complete period is not recoverable as a
+        // normal phase correction. Re-anchor rather than chasing old ticks.
+        let phase = nominal <= submitted ? submitted + interval : nominal
+        return (phase, max(phase, submitted + interval * 3 / 4))
+    }
+
     // MARK: - Continuous RAW Capture Loop
 
     private func startFrameTimer() {
@@ -1521,6 +1621,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         let slotDriven = usesLowLatencyPath(for: camera)
         captureLock.withLock { pendingSlotWakeTick = nil }
         nextUltraWideCaptureAt = .now()
+        ultraWidePhaseDeadline = nextUltraWideCaptureAt
         let timer = DispatchSource.makeTimerSource(queue: captureQueue)
         if slotDriven {
             timer.schedule(deadline: nextUltraWideCaptureAt, leeway: .nanoseconds(500_000))
@@ -1580,8 +1681,18 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 
         // Only captureQueue submits requests; delegates only release slots.
         // Avoid constructing settings or reading device metadata when busy.
+        // The iPhone 12 Pro ultra-wide benefits modestly from one additional
+        // outstanding request. Keep the original ISP cap and 24 Hz pacing.
+        let sensorLimit = slotDriven ? 3 : maxSensorInFlight
+        // Observe readiness, don't gate on it: changing both policies would
+        // confound the queue-depth comparison. This is a bounded burst, not
+        // a guarantee that AVFoundation will service all requests promptly.
+        let readiness = slotDriven ? Int(photoOutput.captureReadiness.rawValue) : nil
         let canCapture = captureLock.withLock {
-            let sensorBusy = sensorActiveIDs.count >= maxSensorInFlight
+            if isRecordingMode, let readiness {
+                recordingReadinessAttempts[readiness, default: 0] += 1
+            }
+            let sensorBusy = sensorActiveIDs.count >= sensorLimit
             let ispBusy = activeCaptureIDs.count >= maxISPInFlight
             if sensorBusy || ispBusy {
                 if isRecordingMode && !recoveringSlot {
@@ -1598,9 +1709,17 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 
         // Unique settings object every shot (required). Type matches prepared array.
         let settings = makeRAWPhotoSettings()
-        let shot = ShotState(camera: camera, iso: camera.iso,
-                             exposureDuration: camera.exposureDuration.seconds,
-                             gains: camera.deviceWhiteBalanceGains)
+        let iso = camera.iso
+        let exposure = camera.exposureDuration.seconds
+        let gains = camera.deviceWhiteBalanceGains
+        let minDuration = camera.activeVideoMinFrameDuration.seconds
+        let maxDuration = camera.activeVideoMaxFrameDuration.seconds
+        let submittedAt = DispatchTime.now()
+        let submittedHostTime = CACurrentMediaTime()
+        let shot = ShotState(camera: camera, iso: iso,
+                             exposureDuration: exposure,
+                             gains: gains,
+                             submittedHostTime: submittedHostTime)
         captureLock.withLock {
             _ = activeCaptureIDs.insert(settings.uniqueID)
             _ = sensorActiveIDs.insert(settings.uniqueID)
@@ -1608,21 +1727,40 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             if isRecordingMode && currentRecordingSessionID > 0 {
                 captureSessionIDs[settings.uniqueID] = currentRecordingSessionID
                 recordingCaptureRequests += 1
+                recordingSensorLimit = sensorLimit
+                recordingPeakSensorRequests = max(recordingPeakSensorRequests, sensorActiveIDs.count)
+                if let readiness { recordingReadinessSubmissions[readiness, default: 0] += 1 }
+                if firstRequestHostTime == nil { firstRequestHostTime = submittedHostTime }
+                lastRequestHostTime = submittedHostTime
+                recordingLensName = camera.deviceType.rawValue
+                recordingVideoMinDuration = minDuration
+                recordingVideoMaxDuration = maxDuration
                 if recoveringSlot { recordingRecoveredTicks += 1 }
             }
         }
         if slotDriven {
-            // Resume as soon as a real slot becomes available, then pace the
-            // next submission from this one. Never issue a catch-up burst.
-            nextUltraWideCaptureAt = .now() + minFrameInterval
+            let next = Self.nextCaptureDeadline(
+                previous: ultraWidePhaseDeadline.uptimeNanoseconds,
+                submitted: submittedAt.uptimeNanoseconds,
+                interval: UInt64(minFrameInterval * 1_000_000_000))
+            ultraWidePhaseDeadline = DispatchTime(uptimeNanoseconds: next.phase)
+            nextUltraWideCaptureAt = DispatchTime(uptimeNanoseconds: next.deadline)
             captureTimer?.schedule(deadline: nextUltraWideCaptureAt, leeway: .nanoseconds(500_000))
         }
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
     private func releaseSensorSlot(for uniqueID: Int64) {
+        let now = CACurrentMediaTime()
         let wake: UInt64? = captureLock.withLock {
             guard sensorActiveIDs.remove(uniqueID) != nil else { return nil }
+            if captureSessionIDs[uniqueID] == recordingSessionCounter,
+               let shot = shotStates[uniqueID] {
+                let milliseconds = (now - shot.submittedHostTime) * 1000
+                recordingSensorReleaseCount += 1
+                recordingSensorReleaseMs += milliseconds
+                recordingSensorReleaseMaxMs = max(recordingSensorReleaseMaxMs, milliseconds)
+            }
             let tick = pendingSlotWakeTick
             pendingSlotWakeTick = nil
             return tick
@@ -1824,6 +1962,11 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         if let error {
+            captureLock.withLock {
+                if captureSessionIDs[resolvedSettings.uniqueID] == recordingSessionCounter {
+                    recordingFinishErrors += 1
+                }
+            }
             print("[CaptureController] didFinishCaptureFor error: \(error.localizedDescription)")
         }
         // Fallback cleanups in case didCapturePhotoFor or didFinishProcessingPhoto were skipped
@@ -1849,18 +1992,41 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         }
 
         if let error {
+            captureLock.withLock {
+                if captureSessionIDs[requestID] == recordingSessionCounter { recordingPhotoErrors += 1 }
+            }
             print("[CaptureController] Capture error: \(error.localizedDescription)")
             return
         }
 
         guard let systemBuffer = photo.pixelBuffer else {
+            captureLock.withLock {
+                if captureSessionIDs[requestID] == recordingSessionCounter { recordingPhotoErrors += 1 }
+            }
             print("[CaptureController] No pixel buffer on RAW photo")
             return
         }
 
+        let photoTime = photo.timestamp
+        let photoWidth = CVPixelBufferGetWidth(systemBuffer)
+        let photoHeight = CVPixelBufferGetHeight(systemBuffer)
+        captureLock.withLock {
+            if captureSessionIDs[requestID] == recordingSessionCounter {
+                recordingPhotoCallbacks += 1
+                recordingRawWidth = photoWidth
+                recordingRawHeight = photoHeight
+                if photoTime.isNumeric {
+                    if !firstPhotoTimestamp.isNumeric || photoTime < firstPhotoTimestamp { firstPhotoTimestamp = photoTime }
+                    if !lastPhotoTimestamp.isNumeric || photoTime > lastPhotoTimestamp { lastPhotoTimestamp = photoTime }
+                }
+            }
+        }
         // CRITICAL: copy into our pooled buffer so system can recycle systemBuffer.
         let copyStart = CACurrentMediaTime()
         guard let owned = copyBayerPixelBuffer(systemBuffer) else {
+            captureLock.withLock {
+                if captureSessionIDs[requestID] == recordingSessionCounter { recordingCopyFailures += 1 }
+            }
             print("[CaptureController] Failed to copy Bayer buffer")
             return
         }
@@ -1952,8 +2118,9 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         let metadataMilliseconds = (CACurrentMediaTime() - metadataStart) * 1000
         let shotSessionID: UInt64 = captureLock.withLock {
             let id = captureSessionIDs.removeValue(forKey: requestID) ?? 0
-            if id > 0 && id == currentRecordingSessionID {
+            if id > 0 && id == recordingSessionCounter {
                 recordingRawFrames += 1
+                recordingLastExposureSeconds = exposureDuration
                 recordingCopyMilliseconds += copyMilliseconds
                 recordingMaxCopyMilliseconds = max(recordingMaxCopyMilliseconds, copyMilliseconds)
                 recordingMetadataMilliseconds += metadataMilliseconds
