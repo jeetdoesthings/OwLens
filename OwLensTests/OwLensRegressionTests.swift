@@ -56,6 +56,22 @@ final class OwLensRegressionTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: movie.path))
     }
 
+    func testSuccessfulPhotosCleanupRemovesOnlyExportedPair() throws {
+        let files = FileManager.default
+        let base = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? files.removeItem(at: base) }
+        try files.createDirectory(at: base, withIntermediateDirectories: true)
+        let movie = base.appendingPathComponent("OWL_exported.mov")
+        let sidecar = movie.deletingPathExtension().appendingPathExtension("gcsv")
+        let unrelated = base.appendingPathComponent("OWL_unexported.mov")
+        for url in [movie, sidecar, unrelated] { try Data([1, 2, 3]).write(to: url) }
+        XCTAssertTrue(CameraViewModel.removeExportedTemporaryRecording(at: movie))
+        XCTAssertFalse(files.fileExists(atPath: movie.path))
+        XCTAssertFalse(files.fileExists(atPath: sidecar.path))
+        XCTAssertTrue(files.fileExists(atPath: unrelated.path))
+        XCTAssertTrue(CameraViewModel.removeExportedTemporaryRecording(at: movie))
+    }
+
     func testStorageReservesBothOriginalAndExportCopy() {
         let reserve = StorageEstimator.safetyReserveBytes
         let rate = 10_000_000.0

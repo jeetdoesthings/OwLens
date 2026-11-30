@@ -2187,48 +2187,70 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         }
 
         defer { endSaveTask() }
-        let saveToPhotos = selectedSaveDestination == .photos
-        let original: URL
-        do {
-            original = try await Task.detached(priority: .utility) {
-                let files = FileManager.default
-                let documents = try files.url(for: .documentDirectory, in: .userDomainMask,
-                                               appropriateFor: nil, create: true)
-                let folder = documents.appendingPathComponent("Original Recordings", isDirectory: true)
-                try files.createDirectory(at: folder, withIntermediateDirectories: true)
-                let target = Self.uniqueDestinationURL(in: folder, preferredName: url.lastPathComponent)
-                try Self.transferRecording(at: url, to: target, copyMovie: false)
-                return target
-            }.value
-        } catch {
-            await recoverUnexportedRecording(url, reason: "Couldn’t save the original MOV: \(error.localizedDescription)")
+        if selectedSaveDestination == .files {
+            // The default Files destination is user-visible local storage, not
+            // an extra copy of a Photos export.
+            do {
+                try await Task.detached(priority: .utility) {
+                    let files = FileManager.default
+                    let documents = try files.url(for: .documentDirectory, in: .userDomainMask,
+                                                   appropriateFor: nil, create: true)
+                    let folder = documents.appendingPathComponent("Original Recordings", isDirectory: true)
+                    try files.createDirectory(at: folder, withIntermediateDirectories: true)
+                    let target = Self.uniqueDestinationURL(in: folder, preferredName: url.lastPathComponent)
+                    try Self.transferRecording(at: url, to: target, copyMovie: false)
+                }.value
+                statusText = "Saved to Files"
+                showToast("Saved to Files")
+            } catch {
+                await recoverUnexportedRecording(url, reason: "Files save failed: \(error.localizedDescription)")
+            }
             return
         }
 
-        guard saveToPhotos else {
-            statusText = "Original saved to Files"
-            showToast("Original saved to Files")
-            return
-        }
-
+        // Keep the temporary MOV until PhotoKit confirms the import. Do not
+        // retain another permanent copy in Documents after successful export.
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
-            statusText = "Original saved to Files"
-            errorMessage = "Photos access denied. Your original is in Files → On My iPhone → OwLens → Original Recordings."
+            await recoverUnexportedRecording(url, reason: "Photos access denied")
             return
         }
         do {
             try await PHPhotoLibrary.shared().performChanges {
                 let options = PHAssetResourceCreationOptions()
-                options.originalFilename = original.lastPathComponent
-                PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: original, options: options)
+                options.originalFilename = url.lastPathComponent
+                PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: url, options: options)
             }
-            statusText = "Saved to Files and Photos"
-            showToast("Original saved to Files and Photos")
         } catch {
-            statusText = "Original saved to Files"
-            errorMessage = "Photos save failed. Your original is in Files → On My iPhone → OwLens → Original Recordings."
+            await recoverUnexportedRecording(url, reason: "Photos save failed: \(error.localizedDescription)")
+            return
         }
+        let cleaned = await Task.detached(priority: .utility) {
+            Self.removeExportedTemporaryRecording(at: url)
+        }.value
+        statusText = "Saved to Photos"
+        showToast("Saved to Photos")
+        if !cleaned {
+            errorMessage = "Saved to Photos, but temporary file cleanup failed."
+        }
+    }
+
+    /// Call only after a successful Photos transaction. Files exports retain
+    /// their GCSV companion; Photos exports use the MOV's embedded motion data.
+    @discardableResult
+    nonisolated static func removeExportedTemporaryRecording(at url: URL) -> Bool {
+        let files = FileManager.default
+        var cleaned = true
+        for item in [url, url.deletingPathExtension().appendingPathExtension("gcsv")] {
+            do { try files.removeItem(at: item) }
+            catch let error as NSError {
+                if error.domain == NSCocoaErrorDomain &&
+                    (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError) { continue }
+                cleaned = false
+                print("[CameraViewModel] Exported file cleanup failed: \(error.localizedDescription)")
+            }
+        }
+        return cleaned
     }
 
     private func verifyRecordedVideo(at url: URL, codec: VideoCodecOption, requireTenBit: Bool) async throws {

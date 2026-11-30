@@ -4,6 +4,12 @@
 
 🦉 **OwLens** is a native iOS cinema camera that captures Bayer RAW still frames and processes them on the GPU into grading-friendly 10-bit Log video, with manual camera controls.
 
+## What's new in v2.2.2
+
+- Photos exports no longer retain a second MOV or GCSV in app storage after successful import. Failed exports are still recovered to Files.
+- Files exports retain their original MOV and companion GCSV at the selected destination; redundant motion-data copies are no longer created on successful sidecar writes.
+- Existing local originals are not automatically deleted by upgrading. Review or move them in Files → On My iPhone → OwLens before removing them.
+
 ## What's new in v2.2.1
 
 - Phase-preserving ultra-wide capture scheduling and a modest increase in outstanding RAW capture requests on iPhone 12 Pro.
@@ -25,7 +31,7 @@
 - 24 fps constant-frame-rate output, anchored to capture timestamps. Missing real frames are held to maintain timing; actual unique-frame rate depends on the lens, device and thermal conditions.
 - Apple Log 2 and S-Log3 transfer functions, with a Rec.709 monitoring transform that does not alter the recorded Log image.
 - Manual ISO and shutter angle, focus and white balance controls, exposure presets, zebras, focus peaking, grids, horizon level, histogram and waveform.
-- Embedded CAMM motion metadata and companion GCSV files for stabilization workflows. Keep the original MOV and sidecar for best compatibility.
+- Embedded CAMM motion metadata and companion GCSV files for Files exports. Photos exports retain only the imported MOV; use Files if a separate sidecar is required.
 - Photos and Files destinations, storage budgeting, and recovery of unfinished recordings.
 
 ## Framing & Recording Modes

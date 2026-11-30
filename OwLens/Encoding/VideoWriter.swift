@@ -907,8 +907,8 @@ final class VideoWriter: @unchecked Sendable {
         } catch {
             sidecarError = error
         }
-        let fallback = GyroMotionRecorder.saveGCSVFile(data: data, videoFileName: url.lastPathComponent)
         guard let sidecarError else { return nil }
+        let fallback = GyroMotionRecorder.saveGCSVFile(data: data, videoFileName: url.lastPathComponent)
         let detail = fallback != nil
             ? "Motion data saved separately in OwLens Gyro."
             : "Motion data could not be saved."
