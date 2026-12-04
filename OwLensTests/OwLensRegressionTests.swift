@@ -1,9 +1,138 @@
 import AVFoundation
 import CoreVideo
 import XCTest
+import simd
 @testable import OwLens
 
 final class OwLensRegressionTests: XCTestCase {
+    func testRecordingRAWPolicyIsThermallyInvariant() {
+        for preferBinning in [false, true] {
+            for zoom: Float in [1, 1.5] {
+                for strength: Float in [0, 1] {
+                    let nominal = MetalPipeline.rawProcessingPolicy(recording: true, thermal: .nominal,
+                        preferBinnedRAW: preferBinning, rawWidth: 4032, rawHeight: 3024,
+                        outputWidth: 2016, outputHeight: 1512, zoom: zoom, denoise: strength)
+                    XCTAssertEqual(nominal.bin, preferBinning && zoom == 1)
+                    XCTAssertEqual(nominal.defectCorrection, strength > 0)
+                    for thermal: ProcessInfo.ThermalState in [.fair, .serious, .critical] {
+                        let actual = MetalPipeline.rawProcessingPolicy(recording: true, thermal: thermal,
+                            preferBinnedRAW: preferBinning, rawWidth: 4032, rawHeight: 3024,
+                            outputWidth: 2016, outputHeight: 1512, zoom: zoom, denoise: strength)
+                        XCTAssertEqual(actual.bin, nominal.bin)
+                        XCTAssertEqual(actual.defectCorrection, nominal.defectCorrection)
+                    }
+                }
+            }
+        }
+        let preview = MetalPipeline.rawProcessingPolicy(recording: false, thermal: .serious,
+            preferBinnedRAW: false, rawWidth: 4032, rawHeight: 3024,
+            outputWidth: 1600, outputHeight: 1200, zoom: 1, denoise: 1)
+        XCTAssertTrue(preview.bin)
+        XCTAssertFalse(preview.defectCorrection)
+    }
+
+    func testThermalMonitoringKeepsPrecisionPreviewAndSuspendsCriticalScopes() {
+        let normal = CameraViewModel.monitoringIntervals(recording: true, thermal: .nominal, precision: false)
+        XCTAssertEqual(normal.preview, 0)
+        XCTAssertEqual(normal.scope, 0.25)
+        let hot = CameraViewModel.monitoringIntervals(recording: true, thermal: .serious, precision: false)
+        XCTAssertGreaterThan(hot.preview, normal.preview)
+        XCTAssertGreaterThan(hot.scope, normal.scope)
+        let precision = CameraViewModel.monitoringIntervals(recording: true, thermal: .serious, precision: true)
+        XCTAssertEqual(precision.preview, 0)
+        let critical = CameraViewModel.monitoringIntervals(recording: true, thermal: .critical, precision: false)
+        XCTAssertTrue(critical.scope.isInfinite)
+    }
+
+    func testScreenDimmingNeverBrightensAndRespectsExternalChanges() {
+        XCTAssertEqual(CameraScreenDimming.dimmedBrightness(from: 0.8), 0.15)
+        XCTAssertEqual(CameraScreenDimming.dimmedBrightness(from: 0.05), 0.05)
+        XCTAssertEqual(CameraScreenDimming.dimmedBrightness(from: 0), 0)
+        XCTAssertTrue(CameraScreenDimming.shouldRestore(current: 0.15, applied: 0.15))
+        XCTAssertTrue(CameraScreenDimming.shouldRestore(current: 0.152, applied: 0.15))
+        XCTAssertFalse(CameraScreenDimming.shouldRestore(current: 0.4, applied: 0.15))
+        XCTAssertFalse(CameraScreenDimming.shouldRestore(current: 0.05, applied: 0.15))
+    }
+
+    func testFreshCaptureFrameRequiresValidRecentHostTime() {
+        XCTAssertFalse(CameraViewModel.isFreshCaptureFrame(last: 0, now: 100))
+        XCTAssertFalse(CameraViewModel.isFreshCaptureFrame(last: 101, now: 100))
+        XCTAssertFalse(CameraViewModel.isFreshCaptureFrame(last: 98.99, now: 100))
+        XCTAssertFalse(CameraViewModel.isFreshCaptureFrame(last: .nan, now: 100))
+        XCTAssertTrue(CameraViewModel.isFreshCaptureFrame(last: 99, now: 100))
+        XCTAssertTrue(CameraViewModel.isFreshCaptureFrame(last: 100, now: 100))
+    }
+
+    func testAVBoundaryWarningThreshold() {
+        XCTAssertFalse(CameraViewModel.hasLargeAVBoundaryMismatch(start: 0, end: 0))
+        XCTAssertFalse(CameraViewModel.hasLargeAVBoundaryMismatch(start: 0.25, end: -0.25))
+        XCTAssertTrue(CameraViewModel.hasLargeAVBoundaryMismatch(start: 0.251, end: 0))
+        XCTAssertTrue(CameraViewModel.hasLargeAVBoundaryMismatch(start: 0, end: -0.251))
+        XCTAssertTrue(CameraViewModel.hasLargeAVBoundaryMismatch(start: .nan, end: 0))
+    }
+
+    func testPreviewResolutionKeepsRecordingDimensionsSeparate() {
+        let ordinary = CameraViewModel.previewDimensions(width: 2016, height: 1512, precisionMonitoring: false)
+        XCTAssertEqual(ordinary.0, 960)
+        XCTAssertEqual(ordinary.1, 720)
+        let precision = CameraViewModel.previewDimensions(width: 2016, height: 1512, precisionMonitoring: true)
+        XCTAssertEqual(precision.0, 1920)
+        XCTAssertEqual(precision.1, 1440)
+        let hd = CameraViewModel.previewDimensions(width: 1920, height: 1080, precisionMonitoring: true)
+        XCTAssertEqual(hd.0, 1920)
+        XCTAssertEqual(hd.1, 1080)
+        let hdOrdinary = CameraViewModel.previewDimensions(width: 1920, height: 1080, precisionMonitoring: false)
+        XCTAssertEqual(hdOrdinary.0, 960)
+        XCTAssertEqual(hdOrdinary.1, 540)
+        let small = CameraViewModel.previewDimensions(width: 640, height: 360, precisionMonitoring: false)
+        XCTAssertEqual(small.0, 640)
+        XCTAssertEqual(small.1, 360)
+    }
+
+    func testPreviewDrawSignatureChangesOnlyForRenderingInputs() {
+        let settings = CameraPreviewView.RenderSettings()
+        let size = CGSize(width: 1920, height: 1080)
+        let original = CameraPreviewView.DrawSignature(frameRevision: 1, settings: settings, drawableSize: size, interfaceFlipped: false)
+        XCTAssertEqual(original, CameraPreviewView.DrawSignature(frameRevision: 1, settings: settings, drawableSize: size, interfaceFlipped: false))
+        XCTAssertNotEqual(original, CameraPreviewView.DrawSignature(frameRevision: 2, settings: settings, drawableSize: size, interfaceFlipped: false))
+        XCTAssertNotEqual(original, CameraPreviewView.DrawSignature(frameRevision: 1, settings: settings, drawableSize: size, interfaceFlipped: true))
+        XCTAssertNotEqual(original, CameraPreviewView.DrawSignature(frameRevision: 1, settings: settings, drawableSize: CGSize(width: 1280, height: 720), interfaceFlipped: false))
+        var changed = settings
+        changed.showFocusPeaking = true
+        XCTAssertNotEqual(original, CameraPreviewView.DrawSignature(frameRevision: 1, settings: changed, drawableSize: size, interfaceFlipped: false))
+    }
+
+    func testWideRecordingRequestOverlapIsBoundedAndDeviceSpecific() {
+        XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInWideAngleCamera, recording: true, baseline: 2), 3)
+        XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInWideAngleCamera, recording: false, baseline: 2), 2)
+        XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInUltraWideCamera, recording: false, baseline: 2), 3)
+        XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInUltraWideCamera, recording: true, baseline: 2), 3)
+        XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInTelephotoCamera, recording: true, baseline: 2), 3)
+        XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInTelephotoCamera, recording: false, baseline: 2), 2)
+        XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone15,2", lens: .builtInTelephotoCamera, recording: true, baseline: 2), 2)
+        XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone15,2", lens: .builtInWideAngleCamera, recording: true, baseline: 2), 2)
+    }
+
+    func testReadinessPacingAppliesOnlyToWideAndTelephotoOn12Pro() {
+        XCTAssertTrue(CaptureController.supportsReadinessPacing(hardware: "iPhone13,3", lens: .builtInWideAngleCamera))
+        XCTAssertTrue(CaptureController.supportsReadinessPacing(hardware: "iPhone13,3", lens: .builtInTelephotoCamera))
+        XCTAssertFalse(CaptureController.supportsReadinessPacing(hardware: "iPhone13,3", lens: .builtInUltraWideCamera))
+        XCTAssertFalse(CaptureController.supportsReadinessPacing(hardware: "iPhone15,2", lens: .builtInWideAngleCamera))
+        XCTAssertFalse(CaptureController.supportsReadinessPacing(hardware: "iPhone15,2", lens: .builtInTelephotoCamera))
+    }
+
+    func testWideCaptureRetryIsBoundedAndSpaced() {
+        let t: UInt64 = 1_000_000_000
+        let period: UInt64 = 40_000_000
+        XCTAssertEqual(CaptureController.wideRetryDeadline(tickStart: t, now: t, lastSubmitted: t - period, interval: period), t + 2_000_000)
+        XCTAssertEqual(CaptureController.wideRetryDeadline(tickStart: t, now: t + 3_000_000, lastSubmitted: t - 24_000_000, interval: period), t + 6_000_000)
+        XCTAssertEqual(CaptureController.wideRetryDeadline(tickStart: t, now: t + 8_000_000, lastSubmitted: t - period, interval: period), t + 10_000_000)
+        XCTAssertNil(CaptureController.wideRetryDeadline(tickStart: t, now: t + 9_000_000, lastSubmitted: t - period, interval: period))
+        XCTAssertNil(CaptureController.wideRetryDeadline(tickStart: t, now: t, lastSubmitted: t - 10_000_000, interval: period))
+        XCTAssertNil(CaptureController.wideRetryDeadline(tickStart: t, now: t - 1, lastSubmitted: 0, interval: period))
+        XCTAssertNil(CaptureController.wideRetryDeadline(tickStart: t, now: t, lastSubmitted: 0, interval: 0))
+    }
+
     func testUltraWideCapturePhaseDoesNotAccumulateSmallDelays() {
         let period: UInt64 = 40_000_000
         let start: UInt64 = 1_000_000_000
@@ -23,6 +152,141 @@ final class OwLensRegressionTests: XCTestCase {
         XCTAssertTrue(MetalPipeline.runLogCurvesStandardComplianceTest())
         XCTAssertTrue(MetalPipeline.runHighlightShoulderTest())
         XCTAssertTrue(MetalPipeline.runMalvarNeutralityTest())
+    }
+
+    func testCineProfilePreservesGammaAndUsesPublishedPrimaries() {
+        // Sony S-Gamut3.Cine -> XYZ D65, from published xy primaries.
+        let cineToXYZ = simd_float3x3(
+            SIMD3<Float>(0.599083921, 0.215075820, -0.032065850),
+            SIMD3<Float>(0.248925516, 0.885068502, -0.027658391),
+            SIMD3<Float>(0.102446490, -0.100144322, 1.148781991))
+        let rec2020ToXYZ = simd_float3x3(
+            SIMD3<Float>(0.636958048, 0.262700212, 0),
+            SIMD3<Float>(0.144616904, 0.677998072, 0.028072693),
+            SIMD3<Float>(0.168880975, 0.059301716, 1.060985058))
+        let converted = cineToXYZ * WhiteBalanceParams.bt2020ToSGamut3Cine
+        for column in 0..<3 {
+            XCTAssertLessThan(simd_length(converted[column] - rec2020ToXYZ[column]), 0.00001)
+        }
+        let neutrals = WhiteBalanceParams.bt2020ToSGamut3Cine * SIMD3<Float>(repeating: 0.18)
+        XCTAssertLessThan(simd_length(neutrals - SIMD3<Float>(repeating: 0.18)), 0.00001)
+        let samples: [Float] = [-0.01, 0, 0.01125, 0.18, 0.9, 1, 8, 16, 32]
+        for value in samples {
+            let input = SIMD3<Float>(repeating: value)
+            let cine = LogCurve.apply(input, type: .sLog3Cine)
+            XCTAssertEqual(cine.x, min(1, max(0, LogCurve.sLog3Approx(value))))
+            XCTAssertEqual(LogCurve.inverse(cine, type: .sLog3Cine).x, value, accuracy: max(0.00001, abs(value) * 0.00001))
+        }
+        XCTAssertEqual(LogCurve.apply(SIMD3<Float>(repeating: 0.18), type: .sLog3Cine).x, 420.0 / 1023.0, accuracy: 0.000001)
+        XCTAssertNil(LogCurveType(rawValue: 2))
+        XCTAssertEqual(LogCurveType.uiCases, [.sLog3Cine, .appleLog2])
+        XCTAssertEqual(LogCurveType.sLog3Cine.rawValue, 4)
+        XCTAssertEqual(LogCurveType.sLog3Cine.fileLabel, "SLog3_SGamut3Cine")
+    }
+
+    func testCineFileSignalingRejectsFalseColorTags() throws {
+        func description(primaries: CFString? = nil, transfer: CFString? = nil,
+                         matrix: CFString = kCVImageBufferYCbCrMatrix_ITU_R_2020,
+                         fullRange: Bool = false) throws -> CMFormatDescription {
+            var extensions: [String: Any] = [
+                kCMFormatDescriptionExtension_YCbCrMatrix as String: matrix,
+                kCMFormatDescriptionExtension_FullRangeVideo as String: fullRange]
+            if let primaries { extensions[kCMFormatDescriptionExtension_ColorPrimaries as String] = primaries }
+            if let transfer { extensions[kCMFormatDescriptionExtension_TransferFunction as String] = transfer }
+            var format: CMVideoFormatDescription?
+            XCTAssertEqual(CMVideoFormatDescriptionCreate(allocator: kCFAllocatorDefault,
+                codecType: kCMVideoCodecType_HEVC, width: 128, height: 128,
+                extensions: extensions as CFDictionary, formatDescriptionOut: &format), noErr)
+            return try XCTUnwrap(format)
+        }
+        XCTAssertTrue(VideoWriter.hasCompatibleCineColorSignaling(try description()))
+        XCTAssertFalse(VideoWriter.hasCompatibleCineColorSignaling(try description(primaries: kCVImageBufferColorPrimaries_ITU_R_2020)))
+        XCTAssertFalse(VideoWriter.hasCompatibleCineColorSignaling(try description(transfer: kCVImageBufferTransferFunction_ITU_R_709_2)))
+        XCTAssertFalse(VideoWriter.hasCompatibleCineColorSignaling(try description(matrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2)))
+        XCTAssertFalse(VideoWriter.hasCompatibleCineColorSignaling(try description(fullRange: true)))
+    }
+
+    func testCameraPreferencesAndConfigurationPersistence() throws {
+        let suite = "OwLens.SettingsTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        // Build 45 included these fields; they must be ignored on migration.
+        let legacy: [String: Any] = ["rememberSettings": true, "audioCodec": "pcm",
+                                     "falseColor": true, "frameGuide": "9:16", "haptics": false]
+        defaults.set(try JSONSerialization.data(withJSONObject: legacy), forKey: CameraPreferences.storageKey)
+        var preferences = CameraPreferences.load(from: defaults)
+        XCTAssertTrue(preferences.rememberSettings)
+        XCTAssertEqual(preferences.audioCodec, "pcm")
+        preferences.save(to: defaults)
+        let migrated = try XCTUnwrap(defaults.data(forKey: CameraPreferences.storageKey))
+        let keys = try XCTUnwrap(JSONSerialization.jsonObject(with: migrated) as? [String: Any])
+        XCTAssertEqual(Set(keys.keys), Set(["rememberSettings", "audioCodec"]))
+        var config = CameraConfiguration()
+        config.iso = 235; config.shutter = 172.8; config.zoom = 1.42; config.micMuted = true
+        config.audioCodec = "pcm"
+        defaults.set(try JSONEncoder().encode(config), forKey: CameraConfiguration.storageKey)
+        XCTAssertEqual(CameraConfiguration.load(from: defaults), config)
+        preferences.rememberSettings = false
+        preferences.save(to: defaults)
+        XCTAssertEqual(preferences.audioCodec, "pcm", "Do not change the live audio control")
+        XCTAssertFalse(CameraPreferences.load(from: defaults).rememberSettings)
+        XCTAssertEqual(CameraPreferences.load(from: defaults).audioCodec, "aac")
+        XCTAssertNil(CameraConfiguration.load(from: defaults))
+        preferences.rememberSettings = true
+        preferences.save(to: defaults)
+        XCTAssertEqual(CameraPreferences.load(from: defaults).audioCodec, "pcm")
+        var bad = config
+        bad.curve = 2; bad.codec = "proRes422HQ"; bad.format = "openGate"; bad.zoom = 4
+        bad.shutter = 500; bad.kelvin = 12000; bad.manualFocus = -1
+        bad.validate()
+        XCTAssertEqual(bad.curve, LogCurveType.sLog3Cine.rawValue)
+        XCTAssertEqual(bad.codec, VideoCodecOption.hevc.rawValue)
+        XCTAssertEqual(bad.zoom, 2); XCTAssertEqual(bad.shutter, 360)
+        XCTAssertEqual(bad.kelvin, 10000); XCTAssertEqual(bad.manualFocus, 0)
+        defaults.set(Data([0, 1, 2]), forKey: CameraConfiguration.storageKey)
+        XCTAssertNil(CameraConfiguration.load(from: defaults))
+    }
+
+    func testMicrophoneIntentSurvivesEmptyRoutesAndFallback() {
+        let builtIn = AudioSourceOption(id: "built", name: "Built-in Mic", portUID: "built")
+        let external = AudioSourceOption(id: "usb", name: "USB Mic", portUID: "usb")
+        let preferred = AudioInputPreference(preferredUID: "usb")
+        XCTAssertNil(preferred.resolve(sources: [.none], activeUID: nil))
+        XCTAssertEqual(preferred.resolve(sources: [.none, builtIn], activeUID: nil), builtIn)
+        XCTAssertEqual(preferred.resolve(sources: [.none, builtIn, external], activeUID: "built"), external)
+        XCTAssertEqual(AudioInputPreference().resolve(sources: [.none, builtIn, external], activeUID: "usb"), external)
+        XCTAssertEqual(AudioInputPreference(muted: true).resolve(sources: [.none, builtIn], activeUID: "built"), AudioSourceOption.none)
+        var legacy = CameraConfiguration()
+        legacy.micMuted = true
+        XCTAssertFalse(legacy.audioInputPreference.muted)
+        legacy.micMuteConfirmed = true
+        XCTAssertTrue(legacy.audioInputPreference.muted)
+    }
+
+    func testStorageEstimateIncludesNativePCMRate() {
+        let aac = StorageEstimator.estimatedBytesPerSecond(format: .openGate, fps: .fps24, codec: .hevc, bitratePreset: .mbps100, includeAudio: true)
+        let pcm = StorageEstimator.estimatedBytesPerSecond(format: .openGate, fps: .fps24, codec: .hevc, bitratePreset: .mbps100, includeAudio: true, audioBitsPerSecond: 3_072_000)
+        XCTAssertEqual(pcm - aac, (3_072_000 - 256_000) / 8, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testStereoMeterPeakHoldAndClipping() {
+        let meter = AudioMonitor()
+        meter.update(left: 1, right: 0.25, channels: 2, now: 1)
+        XCTAssertTrue(meter.levels.clipped)
+        XCTAssertEqual(meter.levels.leftPeak, 1)
+        XCTAssertEqual(meter.levels.rightPeak, 0.25)
+        meter.update(left: 0.1, right: 0.3, channels: 2, now: 1.4)
+        XCTAssertEqual(meter.levels.leftPeak, 1)
+        XCTAssertEqual(meter.levels.rightPeak, 0.3)
+        meter.update(left: 0.1, right: 0.05, channels: 2, now: 1.9)
+        XCTAssertEqual(meter.levels.leftPeak, 0.1)
+        XCTAssertEqual(meter.levels.rightPeak, 0.3)
+        meter.update(left: 0.1, right: 0, channels: 1, now: 3)
+        XCTAssertFalse(meter.levels.clipped)
+        XCTAssertEqual(meter.levels.right, 0)
+        XCTAssertEqual(AudioMonitor.dbFS(0.5), -6.0206, accuracy: 0.001)
+        meter.reset(); XCTAssertEqual(meter.levels.channels, 0)
     }
 
     func testExposureAndScopeMath() {
@@ -65,11 +329,105 @@ final class OwLensRegressionTests: XCTestCase {
         let sidecar = movie.deletingPathExtension().appendingPathExtension("gcsv")
         let unrelated = base.appendingPathComponent("OWL_unexported.mov")
         for url in [movie, sidecar, unrelated] { try Data([1, 2, 3]).write(to: url) }
-        XCTAssertTrue(CameraViewModel.removeExportedTemporaryRecording(at: movie))
+        XCTAssertTrue(CameraViewModel.cleanupExportedRecording(at: movie, embeddedMotionVerified: true).cleaned)
         XCTAssertFalse(files.fileExists(atPath: movie.path))
         XCTAssertFalse(files.fileExists(atPath: sidecar.path))
         XCTAssertTrue(files.fileExists(atPath: unrelated.path))
-        XCTAssertTrue(CameraViewModel.removeExportedTemporaryRecording(at: movie))
+        XCTAssertTrue(CameraViewModel.cleanupExportedRecording(at: movie, embeddedMotionVerified: true).cleaned)
+    }
+
+    func testPendingRecordingSurvivesInterruptedExportAndRecoversBothFiles() throws {
+        let files = FileManager.default
+        let base = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? files.removeItem(at: base) }
+        let pending = try CameraViewModel.pendingRecordingDirectory(documents: base)
+        XCTAssertEqual(pending.lastPathComponent, "Pending Recordings")
+        let movie = pending.appendingPathComponent("OWL_interrupted.mov")
+        let sidecar = movie.deletingPathExtension().appendingPathExtension("gcsv")
+        let orphan = pending.appendingPathComponent("orphan.gcsv")
+        let movieBytes = Data([1, 2, 3]), motionBytes = Data("motion".utf8)
+        try movieBytes.write(to: movie)
+        try motionBytes.write(to: sidecar)
+        try motionBytes.write(to: orphan)
+        CameraViewModel.recoverPendingRecordings(documents: base)
+        let recovered = base.appendingPathComponent("Recovered Recordings/OWL_interrupted.mov")
+        XCTAssertEqual(try Data(contentsOf: recovered), movieBytes)
+        XCTAssertEqual(try Data(contentsOf: recovered.deletingPathExtension().appendingPathExtension("gcsv")), motionBytes)
+        XCTAssertFalse(files.fileExists(atPath: movie.path))
+        XCTAssertFalse(files.fileExists(atPath: sidecar.path))
+        XCTAssertEqual(try Data(contentsOf: orphan), motionBytes)
+        CameraViewModel.recoverPendingRecordings(documents: base)
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: recovered.deletingLastPathComponent().path).count, 2)
+    }
+
+    func testPhotosCleanupKeepsUnverifiedMotionWithoutDuplicateMovie() throws {
+        let files = FileManager.default
+        let base = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? files.removeItem(at: base) }
+        let pending = try CameraViewModel.pendingRecordingDirectory(documents: base)
+        let movie = pending.appendingPathComponent("OWL_clip.mov")
+        let sidecar = movie.deletingPathExtension().appendingPathExtension("gcsv")
+        let gyroFolder = base.appendingPathComponent("OwLens Gyro", isDirectory: true)
+        try files.createDirectory(at: gyroFolder, withIntermediateDirectories: true)
+        let existing = gyroFolder.appendingPathComponent(sidecar.lastPathComponent)
+        let original = Data("existing".utf8), motion = Data("motion".utf8)
+        try original.write(to: existing)
+        try Data([1]).write(to: movie)
+        try motion.write(to: sidecar)
+        let cleanup = CameraViewModel.cleanupExportedRecording(at: movie, embeddedMotionVerified: false, documents: base)
+        XCTAssertTrue(cleanup.cleaned)
+        XCTAssertTrue(cleanup.preservedMotion)
+        XCTAssertFalse(files.fileExists(atPath: movie.path))
+        XCTAssertFalse(files.fileExists(atPath: sidecar.path))
+        XCTAssertEqual(try Data(contentsOf: existing), original)
+        XCTAssertEqual(try Data(contentsOf: gyroFolder.appendingPathComponent("OWL_clip-1.gcsv")), motion)
+    }
+
+    func testPhotosCleanupPreservesMotionWhenFallbackFolderFails() throws {
+        let files = FileManager.default
+        let base = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? files.removeItem(at: base) }
+        let pending = try CameraViewModel.pendingRecordingDirectory(documents: base)
+        let movie = pending.appendingPathComponent("OWL_clip.mov")
+        let sidecar = movie.deletingPathExtension().appendingPathExtension("gcsv")
+        let motion = Data("motion".utf8)
+        try Data([1]).write(to: movie)
+        try motion.write(to: sidecar)
+        try Data([7]).write(to: base.appendingPathComponent("OwLens Gyro"))
+        let cleanup = CameraViewModel.cleanupExportedRecording(at: movie, embeddedMotionVerified: false, documents: base)
+        XCTAssertFalse(cleanup.cleaned)
+        XCTAssertFalse(files.fileExists(atPath: movie.path))
+        XCTAssertEqual(try Data(contentsOf: sidecar), motion)
+    }
+
+    func testCAMMTagRequiresNonemptySufficientSampleTable() throws {
+        let files = FileManager.default
+        let base = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? files.removeItem(at: base) }
+        try files.createDirectory(at: base, withIntermediateDirectories: true)
+        func word(_ value: UInt32) -> Data {
+            var big = value.bigEndian
+            return withUnsafeBytes(of: &big) { Data($0) }
+        }
+        func box(_ type: String, _ payload: Data) -> Data {
+            word(UInt32(payload.count + 8)) + Data(type.utf8) + payload
+        }
+        func fixture(entry: String = "mebx", sampleCount: UInt32, sampleSize: UInt32 = 16) -> Data {
+            let stsd = box("stsd", word(0) + word(1) + box(entry, Data(repeating: 0, count: 8)))
+            let stsz = box("stsz", word(0) + word(sampleSize) + word(sampleCount))
+            return box("moov", box("trak", box("mdia", box("minf", box("stbl", stsd + stsz)))))
+        }
+        for (index, count, entry, size, expected) in [(0, 10, "mebx", 16, true), (1, 0, "mebx", 16, false), (2, 2, "mebx", 16, false), (3, 10, "avc1", 16, false), (4, 10, "mebx", 0, false), (5, 10, "camm", 16, true)] {
+            let url = base.appendingPathComponent("clip-\(index).mov")
+            let original = fixture(entry: entry, sampleCount: UInt32(count), sampleSize: UInt32(size))
+            try original.write(to: url)
+            XCTAssertEqual(VideoWriter.patchMebxToCamm(at: url, minimumSampleCount: 10), expected)
+            if expected {
+                XCTAssertNotNil(try Data(contentsOf: url).range(of: Data("camm".utf8)))
+            } else {
+                XCTAssertEqual(try Data(contentsOf: url), original)
+            }
+        }
     }
 
     func testStorageReservesBothOriginalAndExportCopy() {
@@ -186,6 +544,26 @@ final class OwLensRegressionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), bytes)
     }
 
+    func testStereoAACSettingsAndMonoAccessoryFallback() {
+        XCTAssertEqual(CaptureController.aacChannelCount(builtIn: true, routeChannels: 1), 2)
+        XCTAssertEqual(CaptureController.aacChannelCount(builtIn: false, routeChannels: 1), 1)
+        XCTAssertEqual(CaptureController.aacChannelCount(builtIn: false, routeChannels: 2), 2)
+        XCTAssertEqual(CaptureController.aacChannelCount(builtIn: false, routeChannels: 0), 2)
+        XCTAssertEqual(CaptureController.aacChannelCount(builtIn: false, routeChannels: 8), 2)
+        for channels in [1, 2] {
+            let settings = VideoWriter.aacSettings(channels: channels)
+            XCTAssertEqual(settings[AVFormatIDKey] as? UInt32, kAudioFormatMPEG4AAC)
+            XCTAssertEqual(settings[AVSampleRateKey] as? Int, 48_000)
+            XCTAssertEqual(settings[AVNumberOfChannelsKey] as? Int, channels)
+            XCTAssertEqual(settings[AVEncoderBitRateKey] as? Int, channels * 128_000)
+        }
+    }
+
+    func testStereoOrientationMatchesVideoOrientation() {
+        XCTAssertEqual(CameraViewModel.stereoOrientation(for: .landscapeLeft), .landscapeLeft)
+        XCTAssertEqual(CameraViewModel.stereoOrientation(for: .landscapeRight), .landscapeRight)
+    }
+
     func testPCMTrimmingPreservesCaptureTimestamps() throws {
         for rate: Int32 in [44_100, 48_000] {
             var asbd = AudioStreamBasicDescription(
@@ -257,7 +635,35 @@ final class OwLensRegressionTests: XCTestCase {
         XCTAssertTrue(pipeline.runClippingOverlayRegression())
         #if !targetEnvironment(simulator)
         XCTAssertTrue(pipeline.runSignedLogAndPackingRegression())
+        XCTAssertTrue(pipeline.runThermalRecordingPixelRegression())
         XCTAssertTrue(pipeline.runDNGGainMapTest())
+        #endif
+    }
+
+    func testRecordingThreadgroupBenchmark() throws {
+        #if targetEnvironment(simulator)
+        throw XCTSkip("Requires native device Metal timing and 10-bit IOSurface output")
+        #else
+        let pipeline = try XCTUnwrap(MetalPipeline())
+        XCTAssertTrue(pipeline.runRecordingThreadgroupBenchmark())
+        #endif
+    }
+
+    func testCropRegionRegression() throws {
+        #if targetEnvironment(simulator)
+        throw XCTSkip("Requires native 10-bit IOSurface output")
+        #else
+        let pipeline = try XCTUnwrap(MetalPipeline())
+        let cache = try XCTUnwrap(FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first)
+        let frozenURL = cache.appendingPathComponent("OwLens-Build60-baseline.metallib")
+        guard FileManager.default.fileExists(atPath: frozenURL.path) else {
+            throw XCTSkip("Independent frozen Build 60 Metal library required; no same-library substitute")
+        }
+        let baseline = try XCTUnwrap(MetalPipeline(customLibraryURL: frozenURL))
+        XCTAssertFalse(baseline.benchmarkHasCropRegion, "Must use the independent pre-optimization library")
+        XCTAssertFalse(baseline.benchmarkHasDefectRegion)
+        XCTAssertTrue(pipeline.runCropRegionRegression(referencePipeline: baseline))
+        print("[CropRegion] Independent Build 60 iOS metallib comparison passed if assertions succeed")
         #endif
     }
 }

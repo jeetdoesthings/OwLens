@@ -955,7 +955,7 @@ struct DeviceCapabilities: Sendable {
 
     // MARK: - Hardware id
 
-    static func hardwareMachineIdentifier() -> String {
+    private static let cachedHardwareMachineIdentifier: String = {
         var systemInfo = utsname()
         uname(&systemInfo)
         let mirror = Mirror(reflecting: systemInfo.machine)
@@ -964,7 +964,9 @@ struct DeviceCapabilities: Sendable {
             result.append(Character(UnicodeScalar(UInt8(value))))
         }
         return id.isEmpty ? "unknown" : id
-    }
+    }()
+
+    static func hardwareMachineIdentifier() -> String { cachedHardwareMachineIdentifier }
 
     // MARK: - Chip mapping (identifier → tier)
 

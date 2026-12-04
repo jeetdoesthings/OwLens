@@ -4,6 +4,29 @@
 
 🦉 **OwLens** is a native iOS cinema camera that captures Bayer RAW still frames and processes them on the GPU into grading-friendly 10-bit Log video, with manual camera controls.
 
+## What's new in v2.3.0
+
+- Compact bookmark toggle below the record button remembers the last camera configuration across launches, with device-aware fallback. Turn it off to start with defaults next time, without changing the current shot.
+- Choose AAC (default, lossy) or native Linear PCM (lossless) in the microphone drawer. PCM preserves the capture-delivered sample rate and precision rather than artificially expanding bit depth. Audio format is remembered only while memory is enabled.
+- Separate stereo peak meters and clipping indication. Existing recording recovery and safe storage reserve remain intact.
+- Recording RAW binning and defect correction retain the nominal lens-specific recipe across thermal states. Thermal pressure instead reduces viewfinder and monitoring work; critical temperature still stops and finalizes recording safely. Capture cadence, encoder configuration and motion metadata are unchanged.
+- Reduce redundant clock polling, hidden audio-meter work, level sensor activity outside the active camera, and unnecessary scope and HUD updates. Power savings and sustained recording throughput require physical-device measurement.
+- Efficient cropped/zoomed GPU processing: conservative demosaic and defect-correction regions preserve absolute Bayer coordinates, reflected sampling halos, original RAW clipping, and full-frame fallback. Reuse exact-dimension Bayer blit descriptors and retain the A14-benchmarked 16×16 threadgroup. No changes to the selected recording recipe.
+- Ordinary standby preview now uses a 960-pixel longest edge (960 × 720 Open Gate or 960 × 540 Full HD), **64% fewer output pixels** than the previous 1600-pixel preview. Zebras and focus peaking retain the 1920-pixel precision preview. Recording reuses the full-resolution LOG texture rather than creating a second preview pass.
+- A compact sun button above Record manually caps display brightness at 15%, never increases an already lower brightness, and restores the previous setting when toggled off or leaving the camera unless externally changed. Grey/white zebra icon; read-only battery indicator. No separate battery saver profiles or idle sleep.
+- **Measured GPU efficiency (iPhone 12 Pro/A14, synthetic Bayer fixtures, nominal thermal state):** cropped/zoomed processing reduced GPU command-buffer time by 12.0–45.8% versus full-frame processing, and 3.6–18.5% versus the crop-only implementation in the three tested configurations. All 75 packed-pixel and RGBA16Float comparisons, including clipping alpha, matched the independent frozen Build 60 Metal library exactly. These percentages describe GPU execution time, not measured battery drain.
+- **Battery impact:** actual whole-device power savings and endurance have not yet been measured. For illustration, if resolution-dependent preview work accounts for 25% of standby power and scales linearly with output pixel count, the 64% pixel reduction would yield 16% lower total standby power (about 19% longer runtime), not a measured result or a recording-mode estimate. Local recording reports capture coarse battery, charging, brightness and thermal observations; sustained testing is still required.
+
+## What's new in v2.2.3
+
+- Add S-Log3 / S-Gamut3.Cine as the default recording profile, using the per-lens DNG-derived color matrix, matching Rec.709 monitoring transform and explicit file profile labels. Retain Apple Log 2; retire BT.2020 S-Log3 for new recordings. Check finalized Cine MOV color signaling and codec/bit-depth compatibility before export.
+
+- Request stereo capture on supported built-in microphone routes (including landscape orientation); retain 48 kHz AAC at 256 kbps stereo, with 128 kbps mono for confirmed mono accessory routes. Local recording reports include actual input PCM channel count, sample rate and bit depth; a two-channel file alone does not prove genuine stereo capture.
+
+- Record directly into persistent pending storage. Interrupted recordings remain accessible in Files and are moved to Recovered Recordings on the next launch when possible.
+- Successful Photos exports remove the pending MOV. The companion GCSV is removed only when the original MOV has a verified CAMM tag and sufficient accepted gyro samples; otherwise it is preserved in OwLens Gyro or Pending Recordings. Files exports retain their GCSV, including accelerometer data. Photos metadata retention still requires on-device verification.
+- Keep capture request diagnostics through the final capture callback and synchronize project-generation version settings.
+
 ## What's new in v2.2.2
 
 - Photos exports no longer retain a second MOV or GCSV in app storage after successful import. Failed exports are still recovered to Files.
@@ -31,7 +54,7 @@
 - 24 fps constant-frame-rate output, anchored to capture timestamps. Missing real frames are held to maintain timing; actual unique-frame rate depends on the lens, device and thermal conditions.
 - Apple Log 2 and S-Log3 transfer functions, with a Rec.709 monitoring transform that does not alter the recorded Log image.
 - Manual ISO and shutter angle, focus and white balance controls, exposure presets, zebras, focus peaking, grids, horizon level, histogram and waveform.
-- Embedded CAMM motion metadata and companion GCSV files for Files exports. Photos exports retain only the imported MOV; use Files if a separate sidecar is required.
+- Embedded CAMM motion metadata and companion GCSV files for Files exports. Photos exports remove the redundant MOV and keep a GCSV when embedded gyro verification fails; use Files if a complete separate IMU sidecar (including accelerometer data) is required.
 - Photos and Files destinations, storage budgeting, and recovery of unfinished recordings.
 
 ## Framing & Recording Modes
@@ -50,9 +73,11 @@ Set the input color space and gamma explicitly if automatic recognition is unava
 | OwLens profile | Input color space | Input gamma |
 | :--- | :--- | :--- |
 | Apple Log 2 | Apple Wide Gamut | Apple Log 2 |
-| S-Log3 | Rec.2020 | Sony S-Log3 |
+| S-Log3 / S-Gamut3.Cine (default) | Sony S-Gamut3.Cine | Sony S-Log3 |
 
-Choose your timeline working space or Rec.709 / Gamma 2.4 for delivery. S-Log3 in OwLens uses BT.2020 primaries, not Sony S-Gamut3.Cine. Apple Log 2 metadata is attached on supported OS versions; recognition in third-party editors is not guaranteed.
+Choose your timeline working space or Rec.709 / Gamma 2.4 for delivery. The new Cine profile uses DNG-derived Sony S-Gamut3.Cine RGB primaries. The Cine profile uses the published S-Log3 transfer function and 10-bit **video-range** YCbCr transport with BT.2020 nonconstant-luminance packing coefficients. In Resolve choose Clip Attributes → Data Levels → Video, not Full; the decoded normalized RGB signal is S-Log3. OwLens files are not Sony native full/extended-range XAVC. S-Gamut3.Cine and S-Log3 have no standard NCLC primaries/transfer code; the Cine file leaves these codes unspecified and identifies the exact profile in its filename and descriptive QuickTime metadata. Manually set the input color space and gamma (automatic recognition is not guaranteed). Apple Log 2 metadata is attached on supported OS versions; recognition in third-party editors is not guaranteed.
+
+Older recordings named `*_SLog3_*` (without `SGamut3Cine`) still require Rec.2020 / Sony S-Log3 as their input color space and gamma. The retired profile is no longer selectable; old recordings are unchanged.
 
 ## Performance and compatibility
 

@@ -46,6 +46,7 @@ public final class GyroMotionRecorder: @unchecked Sendable {
     private var samples: [MotionSample] = []
     private var drainedIndex = 0
     private var isRecording = false
+    private var recordingGeneration: UInt64 = 0
     private var startHostTime: TimeInterval = 0
     private var orientation: UIInterfaceOrientation = .landscapeRight
     private var targetFPS: Double = 24.0
@@ -63,6 +64,9 @@ public final class GyroMotionRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        if isRecording { motionManager.stopDeviceMotionUpdates() }
+        recordingGeneration &+= 1
+        let generation = recordingGeneration
         self.orientation = orientation
         self.targetFPS = fps
         self.samples.removeAll()
@@ -79,7 +83,7 @@ public final class GyroMotionRecorder: @unchecked Sendable {
         motionManager.deviceMotionUpdateInterval = 1.0 / 100.0
         motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: motionQueue) { [weak self] motion, _ in
             guard let self, let motion else { return }
-            self.recordSample(motion: motion)
+            self.recordSample(motion: motion, generation: generation)
         }
         print("[GyroMotionRecorder] Started 100Hz IMU sampling for embedded metadata")
     }
@@ -88,6 +92,7 @@ public final class GyroMotionRecorder: @unchecked Sendable {
     public func anchorSession(startHostTime: TimeInterval) {
         lock.lock()
         defer { lock.unlock() }
+        guard isRecording, startHostTime.isFinite else { return }
         let timeShiftMs = (startHostTime - self.startHostTime) * 1000.0
         self.startHostTime = startHostTime
         var updated: [MotionSample] = []
@@ -109,13 +114,14 @@ public final class GyroMotionRecorder: @unchecked Sendable {
         self.drainedIndex = 0
     }
 
-    private func recordSample(motion: CMDeviceMotion) {
+    private func recordSample(motion: CMDeviceMotion, generation: UInt64) {
         lock.lock()
         defer { lock.unlock() }
-        guard isRecording else { return }
+        guard isRecording, generation == recordingGeneration else { return }
 
         let elapsedMs = (motion.timestamp - startHostTime) * 1000.0
-        guard elapsedMs >= 0 else { return }
+        guard elapsedMs.isFinite, elapsedMs >= 0,
+              samples.last.map({ elapsedMs > $0.timeMs }) ?? true else { return }
 
         // Raw gyro rotation rate in rad/s from CMMotionManager
         let rx = motion.rotationRate.x
@@ -126,6 +132,8 @@ public final class GyroMotionRecorder: @unchecked Sendable {
         let rawAx = motion.userAcceleration.x + motion.gravity.x
         let rawAy = motion.userAcceleration.y + motion.gravity.y
         let rawAz = motion.userAcceleration.z + motion.gravity.z
+        guard rx.isFinite, ry.isFinite, rz.isFinite,
+              rawAx.isFinite, rawAy.isFinite, rawAz.isFinite else { return }
 
         // Map device IMU axes to camera video frame axes based on recording orientation
         let gx: Double
@@ -225,11 +233,21 @@ public final class GyroMotionRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         isRecording = false
+        recordingGeneration &+= 1
         motionManager.stopDeviceMotionUpdates()
         if let firstTrailing = samples.firstIndex(where: { $0.timeMs >= upToElapsedSeconds * 1000 }) {
             samples.removeSubrange(firstTrailing...)
         }
         drainedIndex = min(drainedIndex, samples.count)
+    }
+
+    /// Counts the samples that fit in the video timeline. Only acknowledged
+    /// samples have actually been accepted by AVAssetWriter.
+    func embeddedGyroCoverage(upToElapsedSeconds: Double) -> (expected: Int, accepted: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        let expected = samples.prefix { $0.timeMs <= upToElapsedSeconds * 1000 }.count
+        return (expected, min(drainedIndex, expected))
     }
 
     /// Retrieve the closest motion sample for the current video frame.
@@ -331,8 +349,10 @@ public final class GyroMotionRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         isRecording = false
+        recordingGeneration &+= 1
         motionManager.stopDeviceMotionUpdates()
         samples.removeAll()
+        drainedIndex = 0
         print("[GyroMotionRecorder] Stopped motion updates.")
     }
 }

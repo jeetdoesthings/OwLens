@@ -6,15 +6,16 @@ import simd
 /// ARRI LogC3, etc.) require licensed specs or reverse engineering.
 enum LogCurveType: Int, CaseIterable, Identifiable {
     case linear = 0
-    case sLog3Approx = 2
     case appleLog2 = 3
+    // Keep the Cine profile ID stable; retired BT.2020 profile ID 2 is unused.
+    case sLog3Cine = 4
 
     var id: Int { rawValue }
 
     var displayName: String {
         switch self {
         case .linear: return "Linear"
-        case .sLog3Approx: return "S-Log3"
+        case .sLog3Cine: return "SLog3"
         case .appleLog2: return "Apple Log 2"
         }
     }
@@ -22,7 +23,7 @@ enum LogCurveType: Int, CaseIterable, Identifiable {
     var fileLabel: String {
         switch self {
         case .linear: return "Linear"
-        case .sLog3Approx: return "SLog3"
+        case .sLog3Cine: return "SLog3_SGamut3Cine"
         case .appleLog2: return "AppleLog2"
         }
     }
@@ -30,13 +31,37 @@ enum LogCurveType: Int, CaseIterable, Identifiable {
     var shortLabel: String {
         switch self {
         case .linear: return "LINEAR"
-        case .sLog3Approx: return "S-LOG3"
+        case .sLog3Cine: return "SLOG3"
         case .appleLog2: return "APPLE LOG"
         }
     }
 
     /// The curves exposed in the UI (hide linear unless debugging).
-    static var uiCases: [LogCurveType] { [.sLog3Approx, .appleLog2] }
+    static var uiCases: [LogCurveType] { [.sLog3Cine, .appleLog2] }
+
+    var gamutName: String {
+        switch self {
+        case .linear: return "Rec.709"
+        case .sLog3Cine: return "Sony S-Gamut3.Cine"
+        case .appleLog2: return "Apple Wide Gamut"
+        }
+    }
+
+    var gammaName: String {
+        switch self {
+        case .sLog3Cine: return "S-Log3"
+        case .appleLog2: return "Apple Log 2"
+        case .linear: return "Linear"
+        }
+    }
+
+    var profileDetail: String {
+        switch self {
+        case .sLog3Cine: return "S-Gamut3.Cine · S-Log3 · manual input color space"
+        case .appleLog2: return "Apple Wide Gamut · Apple Log 2 · calibration required"
+        case .linear: return "Rec.709 primaries · linear"
+        }
+    }
 }
 
 /// CPU-side log curve math — used for LUT generation and validation.
@@ -108,7 +133,7 @@ enum LogCurve {
         switch type {
         case .linear: return 1.0
         case .appleLog2: return 12.0
-        case .sLog3Approx: return 9.0
+        case .sLog3Cine: return 9.0
         }
     }
 
@@ -123,7 +148,7 @@ enum LogCurve {
         switch type {
         case .linear:
             return simd_clamp(rgb, SIMD3(0,0,0), SIMD3(1,1,1))
-        case .sLog3Approx:
+        case .sLog3Cine:
             return simd_clamp(SIMD3(sLog3Approx(rgb.x), sLog3Approx(rgb.y), sLog3Approx(rgb.z)),
                               SIMD3(repeating: 0), SIMD3(repeating: 1))
         case .appleLog2:
@@ -136,7 +161,7 @@ enum LogCurve {
         switch type {
         case .linear:
             return simd_clamp(rgb, SIMD3(0,0,0), SIMD3(1,1,1))
-        case .sLog3Approx:
+        case .sLog3Cine:
             return SIMD3(inverseSLog3Approx(rgb.x), inverseSLog3Approx(rgb.y), inverseSLog3Approx(rgb.z))
         case .appleLog2:
             return SIMD3(appleLog2Decode(rgb.x), appleLog2Decode(rgb.y), appleLog2Decode(rgb.z))

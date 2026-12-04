@@ -2,6 +2,7 @@ import Foundation
 import Metal
 import MetalKit
 import CoreVideo
+import QuartzCore
 import simd
 
 #if DEBUG
@@ -437,7 +438,7 @@ extension MetalPipeline {
         lscParams = LSCParams(radialR: 0, radialG: 0, radialB: 0, radial4R: 0, radial4G: 0, radial4B: 0,
                              azimuthR: 0, azimuthG: 0, azimuthB: 0)
         let width = 16, height = 16
-        for curve in [LogCurveType.appleLog2, .sLog3Approx] {
+        for curve in [LogCurveType.appleLog2, .sLog3Cine] {
             curveType = curve
             for is422 in [false, true] {
                 use422Encoding = is422
@@ -480,23 +481,366 @@ extension MetalPipeline {
                         print("[PackingRegression] FAIL \(curve) 422=\(is422) DN=\(dn): words=\(actual), expected codes=\(expected)")
                         return false
                     }
+                    Self.attachColorMetadata(to: pb, curveType: .linear)
                     Self.attachColorMetadata(to: pb, curveType: .appleLog2)
                     if #available(iOS 26.0, macOS 26.0, *) {
                         guard let tag = CVBufferCopyAttachment(pb, kCVImageBufferLogTransferFunctionKey, nil),
                               CFEqual(tag, kCVImageBufferLogTransferFunction_AppleLog2) else { return false }
                     }
-                    Self.attachColorMetadata(to: pb, curveType: .sLog3Approx)
+                    Self.attachColorMetadata(to: pb, curveType: .sLog3Cine)
                     if #available(iOS 17.2, macOS 14.2, *) {
                         guard CVBufferCopyAttachment(pb, kCVImageBufferLogTransferFunctionKey, nil) == nil else { return false }
                     } else {
                         guard CVBufferCopyAttachment(pb, "LogTransferFunction" as CFString, nil) == nil else { return false }
                     }
+                    guard CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey, nil) == nil,
+                          CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil) == nil,
+                          let transport = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil),
+                          CFEqual(transport, kCVImageBufferYCbCrMatrix_ITU_R_2020) else { return false }
                     Self.attachColorMetadata(to: pb, curveType: .linear)
                     guard let transfer = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil),
                           CFEqual(transfer, kCVImageBufferTransferFunction_Linear) else { return false }
                 }
             }
         }
+        return true
+    }
+
+    /// Compare every active 10-bit plane word, excluding row padding. The
+    /// same RAW input must produce identical encoded pixels when thermal state
+    /// changes, including explicit lens-specific binning and defect correction.
+    func runThermalRecordingPixelRegression() -> Bool {
+        let saved = (thermalState, processingQuality, curveType, use422Encoding, zoomFactor, denoiseStrength)
+        let levels = (blackLevel, whiteLevel, bayerPattern)
+        let color = (wbParams, lscParams, greenBalance)
+        defer {
+            (thermalState, processingQuality, curveType, use422Encoding, zoomFactor, denoiseStrength) = saved
+            (blackLevel, whiteLevel, bayerPattern) = levels
+            (wbParams, lscParams, greenBalance) = color
+        }
+        let width = 64, height = 48
+        guard let input = makeSyntheticBayerBuffer(width: width, height: height, background: 1024),
+              CVPixelBufferLockBaseAddress(input, []) == kCVReturnSuccess else { return false }
+        guard let base = CVPixelBufferGetBaseAddress(input) else {
+            CVPixelBufferUnlockBaseAddress(input, [])
+            return false
+        }
+        let stride = CVPixelBufferGetBytesPerRow(input)
+        for y in 0..<height {
+            let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt16.self)
+            for x in 0..<width { row[x] = UInt16(900 + (x * 131 + y * 293) % 14500) }
+        }
+        base.advanced(by: 20 * stride).assumingMemoryBound(to: UInt16.self)[20] = 16383
+        CVPixelBufferUnlockBaseAddress(input, [])
+        (blackLevel, whiteLevel, bayerPattern) = (1024.0 / 65535.0, 16383.0 / 65535.0, 0)
+        (wbParams, greenBalance, zoomFactor, denoiseStrength) = (.identity, 1, 1, 1)
+        lscParams = LSCParams(radialR: 0, radialG: 0, radialB: 0, radial4R: 0, radial4G: 0, radial4B: 0,
+                             azimuthR: 0, azimuthG: 0, azimuthB: 0)
+
+        func packedPixels(binned: Bool, thermal: ProcessInfo.ThermalState) -> Data? {
+            thermalState = thermal
+            // Even if a caller accidentally sets previewFast, requesting an
+            // encoder buffer must still select the full recording policy.
+            processingQuality = thermal == .nominal ? .recordQuality : .previewFast
+            let sem = DispatchSemaphore(value: 0)
+            var result: CVPixelBuffer?
+            process(input, encodeWidth: width / 2, encodeHeight: height / 2,
+                    encodeAsBGRA: true, preferBinnedRAW: binned) { _, pb in
+                result = pb
+                sem.signal()
+            }
+            guard sem.wait(timeout: .now() + 10) == .success, let pb = result,
+                  CVPixelBufferGetPlaneCount(pb) == 2,
+                  CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            var data = Data()
+            for plane in 0..<2 {
+                guard let address = CVPixelBufferGetBaseAddressOfPlane(pb, plane) else { return nil }
+                let rowBytes = CVPixelBufferGetWidthOfPlane(pb, plane) * (plane == 0 ? 2 : 4)
+                let rowStride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
+                guard rowStride >= rowBytes else { return nil }
+                for y in 0..<CVPixelBufferGetHeightOfPlane(pb, plane) {
+                    data.append(address.advanced(by: y * rowStride).assumingMemoryBound(to: UInt8.self), count: rowBytes)
+                }
+            }
+            return data
+        }
+        for curve in [LogCurveType.appleLog2, .sLog3Cine] {
+            curveType = curve
+            for is422 in [false, true] {
+                use422Encoding = is422
+                for binned in [false, true] {
+                    guard let reference = packedPixels(binned: binned, thermal: .nominal), !reference.isEmpty else { return false }
+                    for thermal in [ProcessInfo.ThermalState.fair, .serious, .critical] {
+                        guard packedPixels(binned: binned, thermal: thermal) == reference else {
+                            print("[ThermalRegression] FAIL \(curve) 422=\(is422) bin=\(binned) thermal=\(thermal.rawValue)")
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    /// Opt-in synthetic recording benchmark. Use real RAW/output dimensions,
+    /// warm each configuration, and interleave tile candidates to reduce bias
+    /// from changing GPU clocks. Timing excludes CPU plane readback.
+    func runRecordingThreadgroupBenchmark() -> Bool {
+        let saved = (thermalState, processingQuality, curveType, use422Encoding, zoomFactor, denoiseStrength)
+        let levels = (blackLevel, whiteLevel, bayerPattern)
+        let color = (wbParams, lscParams, greenBalance)
+        defer {
+            benchmarkThreadgroup = nil
+            (thermalState, processingQuality, curveType, use422Encoding, zoomFactor, denoiseStrength) = saved
+            (blackLevel, whiteLevel, bayerPattern) = levels
+            (wbParams, lscParams, greenBalance) = color
+        }
+        let width = 4032, height = 3024, outW = 2016, outH = 1512
+        guard let input = makeSyntheticBayerBuffer(width: width, height: height, background: 1024),
+              CVPixelBufferLockBaseAddress(input, []) == kCVReturnSuccess else { return false }
+        guard let base = CVPixelBufferGetBaseAddress(input) else {
+            CVPixelBufferUnlockBaseAddress(input, [])
+            return false
+        }
+        let stride = CVPixelBufferGetBytesPerRow(input)
+        for y in 0..<height {
+            let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt16.self)
+            for x in 0..<width { row[x] = UInt16(900 + (x * 131 + y * 293 + (x ^ y) * 17) % 15484) }
+        }
+        CVPixelBufferUnlockBaseAddress(input, [])
+        thermalState = .nominal // Freeze algorithm selection, not actual device temperature.
+        processingQuality = .recordQuality
+        curveType = .sLog3Cine
+        use422Encoding = false
+        (blackLevel, whiteLevel, bayerPattern) = (1024.0 / 65535.0, 16383.0 / 65535.0, 0)
+        (wbParams, greenBalance, zoomFactor, denoiseStrength) = (.identity, 1, 1, 1)
+        lscParams = LSCParams(radialR: 0, radialG: 0, radialB: 0, radial4R: 0, radial4G: 0, radial4B: 0,
+                             azimuthR: 0, azimuthG: 0, azimuthB: 0)
+        let candidates: [(String, MTLSize?)] = [
+            ("default", nil), ("32x8", MTLSize(width: 32, height: 8, depth: 1)),
+            ("16x8", MTLSize(width: 16, height: 8, depth: 1)),
+            ("8x8", MTLSize(width: 8, height: 8, depth: 1))
+        ]
+        func run(_ binned: Bool, readback: Bool) -> (gpu: Double, wall: Double, pixels: Data?)? {
+            let sem = DispatchSemaphore(value: 0)
+            var output: CVPixelBuffer?
+            let start = CACurrentMediaTime()
+            process(input, encodeWidth: outW, encodeHeight: outH, encodeAsBGRA: true,
+                    preferBinnedRAW: binned, preserveClipping: true) { _, pb in
+                output = pb
+                sem.signal()
+            }
+            guard sem.wait(timeout: .now() + 10) == .success, let pb = output else { return nil }
+            let wall = (CACurrentMediaTime() - start) * 1000
+            let gpu = benchmarkGPUTimeMs
+            guard gpu.isFinite, gpu > 0 else { return nil }
+            guard readback else { return (gpu, wall, nil) }
+            guard CVPixelBufferGetPlaneCount(pb) == 2,
+                  CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            var data = Data()
+            for plane in 0..<2 {
+                guard let address = CVPixelBufferGetBaseAddressOfPlane(pb, plane) else { return nil }
+                let bytes = CVPixelBufferGetWidthOfPlane(pb, plane) * (plane == 0 ? 2 : 4)
+                let row = CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
+                guard row >= bytes else { return nil }
+                for y in 0..<CVPixelBufferGetHeightOfPlane(pb, plane) {
+                    data.append(address.advanced(by: y * row).assumingMemoryBound(to: UInt8.self), count: bytes)
+                }
+            }
+            return (gpu, wall, data)
+        }
+        for binned in [false, true] {
+            benchmarkThreadgroup = nil
+            guard run(binned, readback: false) != nil,
+                  let reference = run(binned, readback: true)?.pixels, !reference.isEmpty else { return false }
+            for (label, tile) in candidates {
+                benchmarkThreadgroup = tile
+                guard run(binned, readback: true)?.pixels == reference else {
+                    print("[ThreadgroupBenchmark] PIXEL MISMATCH \(label) binned=\(binned)")
+                    return false
+                }
+            }
+            var gpu = Array(repeating: [Double](), count: candidates.count)
+            var wall = Array(repeating: [Double](), count: candidates.count)
+            let initialThermal = ProcessInfo.processInfo.thermalState.rawValue
+            for round in 0..<8 {
+                for offset in candidates.indices {
+                    let index = (round + offset) % candidates.count
+                    benchmarkThreadgroup = candidates[index].1
+                    guard let value = run(binned, readback: false) else { return false }
+                    gpu[index].append(value.gpu)
+                    wall[index].append(value.wall)
+                }
+            }
+            for i in candidates.indices {
+                let g = gpu[i].sorted(), w = wall[i].sorted()
+                print("[ThreadgroupBenchmark] \(device.name) binned=\(binned) tile=\(candidates[i].0) GPU_ms=\((g[3]+g[4])/2) wall_ms=\((w[3]+w[4])/2) gpuRange=\(g[0])...\(g[7]) thermal=\(initialThermal)->\(ProcessInfo.processInfo.thermalState.rawValue) pixels=exact")
+            }
+            trimMemory()
+        }
+        return true
+    }
+
+    /// Verify that restricting the demosaic dispatch does not change any
+    /// output words, including the half-float alpha used by zebras. Require an
+    /// independent pre-region library rather than comparing the candidate to itself.
+    func runCropRegionRegression(referencePipeline: MetalPipeline? = nil) -> Bool {
+        guard benchmarkHasCropRegion, benchmarkHasDefectRegion,
+              let reference = referencePipeline, reference !== self,
+              !reference.benchmarkHasCropRegion, !reference.benchmarkHasDefectRegion else {
+            print("[CropRegion] FAIL independent pre-region baseline or candidate region pipeline unavailable")
+            return false
+        }
+        defer {
+            benchmarkDisableCropRegion = false
+            reference.benchmarkDisableCropRegion = false
+            benchmarkDisableDefectRegion = false
+        }
+        func input(_ width: Int, _ height: Int) -> CVPixelBuffer? {
+            guard let pb = makeSyntheticBayerBuffer(width: width, height: height, background: 1024),
+                  CVPixelBufferLockBaseAddress(pb, []) == kCVReturnSuccess else { return nil }
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+            let stride = CVPixelBufferGetBytesPerRow(pb)
+            for y in 0..<height {
+                let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt16.self)
+                for x in 0..<width {
+                    row[x] = (x+y) % 31 == 0 ? 16383 : UInt16(900 + (x*131 + y*293 + (x ^ y)*17) % 15484)
+                }
+            }
+            return pb
+        }
+        func snapshot(_ pipe: MetalPipeline, _ raw: CVPixelBuffer, _ w: Int, _ h: Int,
+                      binned: Bool, flip: Bool, clipping: Bool, readback: Bool) -> (Double, Data?)? {
+            let sem = DispatchSemaphore(value: 0)
+            var result: (LogFrameTexture?, CVPixelBuffer?) = (nil, nil)
+            pipe.process(raw, encodeWidth: w, encodeHeight: h, encodeAsBGRA: true,
+                         flip180: flip, preferBinnedRAW: binned, preserveClipping: clipping) { frame, pb in
+                result = (frame, pb)
+                sem.signal()
+            }
+            guard sem.wait(timeout: .now() + 10) == .success, let log = result.0, let pb = result.1 else { return nil }
+            let ms = pipe.benchmarkGPUTimeMs
+            guard ms.isFinite, ms > 0 else { return nil }
+            guard readback else { return (ms, nil) }
+            guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
+            var data = Data()
+            if CVPixelBufferIsPlanar(pb) {
+                for plane in 0..<CVPixelBufferGetPlaneCount(pb) {
+                    guard let address = CVPixelBufferGetBaseAddressOfPlane(pb, plane) else {
+                        CVPixelBufferUnlockBaseAddress(pb, .readOnly); return nil
+                    }
+                    let row = CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
+                    let bytes = CVPixelBufferGetWidthOfPlane(pb, plane) * (plane == 0 ? 2 : 4)
+                    guard row >= bytes else { CVPixelBufferUnlockBaseAddress(pb, .readOnly); return nil }
+                    for y in 0..<CVPixelBufferGetHeightOfPlane(pb, plane) {
+                        data.append(address.advanced(by: row*y).assumingMemoryBound(to: UInt8.self), count: bytes)
+                    }
+                }
+            } else if let address = CVPixelBufferGetBaseAddress(pb) {
+                let row = CVPixelBufferGetBytesPerRow(pb), bytes = w * 4
+                guard row >= bytes else { CVPixelBufferUnlockBaseAddress(pb, .readOnly); return nil }
+                for y in 0..<h { data.append(address.advanced(by: row*y).assumingMemoryBound(to: UInt8.self), count: bytes) }
+            } else { CVPixelBufferUnlockBaseAddress(pb, .readOnly); return nil }
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+            desc.storageMode = .shared
+            guard let staging = pipe.device.makeTexture(descriptor: desc), let cb = pipe.commandQueue.makeCommandBuffer(),
+                  let blit = cb.makeBlitCommandEncoder() else { return nil }
+            blit.copy(from: log.texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: w, height: h, depth: 1), to: staging, destinationSlice: 0,
+                      destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            guard cb.status == .completed else { return nil }
+            var half = Data(count: w*h*8)
+            half.withUnsafeMutableBytes { ptr in
+                staging.getBytes(ptr.baseAddress!, bytesPerRow: w*8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            }
+            data.append(half)
+            return (ms, data)
+        }
+        func configure(_ pipe: MetalPipeline, curve: LogCurveType, pattern: Int32, zoom: Float, denoise: Float, gain: Bool, is422: Bool) -> Bool {
+            pipe.thermalState = .nominal; pipe.processingQuality = .recordQuality
+            pipe.curveType = curve; pipe.use422Encoding = is422
+            pipe.bayerPattern = pattern; pipe.blackLevel = 1024/65535; pipe.whiteLevel = 16383/65535
+            pipe.zoomFactor = zoom; pipe.denoiseStrength = denoise; pipe.greenBalance = 1.01
+            pipe.wbParams = WhiteBalanceParams(gains: SIMD3(1.27, 1, 0.86), colorMatrix: .init(SIMD3(0.91,0.03,-0.02), SIMD3(0.15,1.04,0.07), SIMD3(-0.04,-0.07,0.95)))
+            pipe.lscParams = LSCParams(radialR: 0.31, radialG: 0.2, radialB: 0.28, radial4R: 0.07, radial4G: 0.01, radial4B: 0.04, azimuthR: 0.02, azimuthG: 0, azimuthB: 0.01, outputScale: 0.91)
+            let map = gain ? DNGGainMap(width: 2, height: 2, rgbaGains: (0..<16).map { 1 + Float($0)*0.027 }, uvScaleX: 0.98, uvScaleY: 0.99, uvOffsetX: 0.01, uvOffsetY: 0, cacheID: "crop-regression", summary: "synthetic") : nil
+            if gain {
+                guard pipe.updateGainMap(map) else { return false }
+                pipe.lscParams.useGainMap = 1
+                pipe.lscParams.gainMapScaleOffset = SIMD4(0.98,0.99,0.01,0)
+            } else { _ = pipe.updateGainMap(nil) }
+            return true
+        }
+        guard let small = input(512, 384) else { return false }
+        var comparisons = 0
+        var unbinnedDefectComparisons = 0
+        var binnedDefectComparisons = 0
+        for curve in [LogCurveType.appleLog2, .sLog3Cine, .linear] {
+            for pattern: Int32 in 0...3 {
+                for variant in 0..<6 {
+                    let zoom: Float = variant == 1 ? 1.31 : (variant == 2 ? 2 : 1)
+                    let w = variant == 5 ? 512 : (variant == 2 ? 254 : 256)
+                    let h = variant == 5 ? 384 : ((variant == 1 || variant == 4) ? 192 : 144)
+                    let binned = variant == 3 || variant == 4, flip = pattern % 2 == 1, clip = variant != 1
+                    let gain = variant % 2 == 1, denoise: Float = variant == 2 ? 0 : 1
+                    let is422 = curve != .linear && variant % 2 == 1
+                    guard configure(reference, curve: curve, pattern: pattern, zoom: zoom, denoise: denoise, gain: gain, is422: is422) else { return false }
+                    reference.benchmarkDisableCropRegion = true
+                    guard let baseline = snapshot(reference, small, w, h, binned: binned, flip: flip, clipping: clip, readback: true)?.1,
+                          configure(self, curve: curve, pattern: pattern, zoom: zoom, denoise: denoise, gain: gain, is422: is422) else { return false }
+                    benchmarkDisableCropRegion = false
+                    guard snapshot(self, small, w, h, binned: binned, flip: flip, clipping: clip, readback: true)?.1 == baseline else {
+                        print("[CropRegion] PIXEL MISMATCH curve=\(curve) CFA=\(pattern) variant=\(variant)"); return false
+                    }
+                    comparisons += 1
+                    if benchmarkUsedDefectRegion {
+                        if binned { binnedDefectComparisons += 1 } else { unbinnedDefectComparisons += 1 }
+                    }
+                }
+            }
+        }
+        guard let full = input(4032, 3024) else { return false }
+        for (w, h, zoom, bin) in [(1920,1080,Float(1),false), (1920,1080,Float(1),true), (2016,1512,Float(1.5),false)] {
+            guard configure(reference, curve: .sLog3Cine, pattern: 0, zoom: zoom, denoise: 1, gain: true, is422: false) else { return false }
+            reference.benchmarkDisableCropRegion = true
+            guard let baseline = snapshot(reference, full, w, h, binned: bin, flip: true, clipping: true, readback: true)?.1,
+                  configure(self, curve: .sLog3Cine, pattern: 0, zoom: zoom, denoise: 1, gain: true, is422: false) else { return false }
+            benchmarkDisableCropRegion = false
+            guard snapshot(self, full, w, h, binned: bin, flip: true, clipping: true, readback: true)?.1 == baseline else { return false }
+            comparisons += 1
+            if benchmarkUsedDefectRegion {
+                if bin { binnedDefectComparisons += 1 } else { unbinnedDefectComparisons += 1 }
+            }
+            // Compare the prior crop-only path separately, not just against
+            // the fully uncropped baseline. Interleave to limit thermal bias.
+            var timings = [[Double](), [Double](), [Double]()]
+            for round in 0..<8 {
+                for offset in 0..<3 {
+                    let i = (round + offset) % 3
+                    benchmarkDisableCropRegion = i == 0
+                    benchmarkDisableDefectRegion = i != 2
+                    guard let t = snapshot(self, full, w, h, binned: bin, flip: true, clipping: true, readback: false)?.0 else { return false }
+                    timings[i].append(t)
+                }
+            }
+            let medians = timings.map { let a = $0.sorted(); return (a[3]+a[4])/2 }
+            benchmarkDisableCropRegion = false
+            benchmarkDisableDefectRegion = false
+            print("[CropRegion] \(device.name) \(w)x\(h) zoom=\(zoom) binned=\(bin) full_ms=\(medians[0]) crop_only_ms=\(medians[1]) optimized_ms=\(medians[2]) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) pixels=exact")
+            trimMemory()
+            if reference !== self { reference.trimMemory() }
+        }
+        guard unbinnedDefectComparisons > 0, binnedDefectComparisons > 0 else {
+            print("[CropRegion] FAIL DPC ROI not exercised in both unbinned and binned modes")
+            return false
+        }
+        print("[CropRegion] PASS \(comparisons) complete packed + RGBA16Float comparisons; DPC ROI unbinned=\(unbinnedDefectComparisons) binned=\(binnedDefectComparisons)")
         return true
     }
 
@@ -523,7 +867,7 @@ extension MetalPipeline {
             texture.replace(region: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0,
                             withBytes: bytes.baseAddress!, bytesPerRow: size * 8)
         }
-        let frame = LogFrameTexture(texture: texture, curve: .sLog3Approx) { _ in }
+        let frame = LogFrameTexture(texture: texture, curve: .sLog3Cine) { _ in }
         let sem = DispatchSemaphore(value: 0)
         var result: ScopeData?
         makeScopeData(from: frame, sampleWidth: 16, sampleHeight: 16) { scope in
@@ -607,6 +951,11 @@ extension MetalPipeline {
             var lut: Int32
             var curve: Int32 = 3
             var flip: Int32
+            var zebraThreshold: Float = 1
+            var peakingColor: Int32 = 0
+            var peakingSensitivity: Int32 = 1
+            var falseColor: Int32 = 0
+            var magnification: Float = 1
         }
         func render(lut: Bool, flip: Bool) -> [UInt8]? {
             let pass = MTLRenderPassDescriptor()
@@ -697,7 +1046,7 @@ extension MetalPipeline {
             print("[LogAnchorTest] FAIL Apple Log 2 18% gray: got \(apple18), expected 0.488272")
             allPassed = false
         }
-        let sony18 = LogCurve.apply(SIMD3<Float>(repeating: 0.18), type: .sLog3Approx).x
+        let sony18 = LogCurve.apply(SIMD3<Float>(repeating: 0.18), type: .sLog3Cine).x
         if abs(sony18 - 420.0 / 1023.0) > eps {
             print("[LogAnchorTest] FAIL S-Log3 18% gray: got \(sony18), expected \(420.0 / 1023.0)")
             allPassed = false

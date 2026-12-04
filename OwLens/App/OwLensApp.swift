@@ -28,7 +28,6 @@ struct RootView: View {
     @State private var permissionDenied = false
     @State private var showSilentModeWarning = false
     @State private var tapFocusPoint: CGPoint? = nil
-    @State private var focusReticleOpacity: Double = 0
     @State private var focusReticleWorkItem: DispatchWorkItem? = nil
 
     var body: some View {
@@ -61,7 +60,6 @@ struct RootView: View {
                             overlayOnly: false,
                             targetFPS: viewModel.selectedFPS.rawValue
                         )
-                        .opacity(1)
                         .allowsHitTesting(true)
                         .ignoresSafeArea()
 
@@ -88,17 +86,18 @@ struct RootView: View {
                         if let focusPt = tapFocusPoint {
                             cinemaFocusReticle
                                 .position(focusPt)
-                                .opacity(focusReticleOpacity)
+                                .transition(.opacity)
                                 .allowsHitTesting(false)
                         }
                     }
                     .contentShape(Rectangle())
                     .onTapGesture(count: 1, coordinateSpace: .local) { loc in
-                        if viewModel.activePanel != nil {
-                            withAnimation {
-                                viewModel.activePanel = nil
-                            }
-                            return
+                        if let panel = viewModel.activePanel {
+                            // DrawerLayer owns the transition. Avoid animating the whole HUD.
+                            viewModel.activePanel = nil
+                            // In the AF drawer, the advertised tap-to-focus action works
+                            // immediately rather than requiring a second tap.
+                            guard panel == .focus, viewModel.isAutoFocus else { return }
                         }
                         if viewModel.zoomMonitor.isSwitcherExpanded || viewModel.zoomMonitor.isWheelActive {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
@@ -106,7 +105,7 @@ struct RootView: View {
                             }
                             return
                         }
-                        guard videoRect.contains(loc) else { return }
+                        guard videoRect.contains(loc), viewModel.canTapToFocus else { return }
                         let nx = (loc.x - videoRect.minX) / videoRect.width
                         let ny = (loc.y - videoRect.minY) / videoRect.height
 
@@ -120,12 +119,12 @@ struct RootView: View {
 
                         tapFocusPoint = loc
                         focusReticleWorkItem?.cancel()
-                        focusReticleOpacity = 1.0
 
                         let work = DispatchWorkItem {
                             withAnimation(.easeOut(duration: 0.25)) {
-                                focusReticleOpacity = 0
+                                tapFocusPoint = nil
                             }
+                            focusReticleWorkItem = nil
                         }
                         focusReticleWorkItem = work
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: work)
@@ -145,6 +144,7 @@ struct RootView: View {
                 // Interactive HUD Controls & Panels (docked to edges on iPad and iPhone)
                 ControlsView(viewModel: viewModel)
                     .ignoresSafeArea()
+
             } else if viewModel.metalPipeline == nil {
                 metalUnavailableView
             } else if let error = viewModel.cameraFailureMessage ?? viewModel.errorMessage {
@@ -237,6 +237,9 @@ struct RootView: View {
             }
         }
         .onDisappear {
+            focusReticleWorkItem?.cancel()
+            focusReticleWorkItem = nil
+            tapFocusPoint = nil
             viewModel.teardownCamera()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
@@ -245,6 +248,33 @@ struct RootView: View {
     }
 
     // MARK: - Focus Reticle View
+
+    private var falseColorLegend: some View {
+        let bands: [(String, Color)] = [
+            ("<5", Color(red: 0.38, green: 0.10, blue: 0.65)),
+            ("5–15", Color(red: 0.10, green: 0.35, blue: 0.95)),
+            ("15–40", .gray),
+            ("40–50", Color(red: 0.10, green: 0.80, blue: 0.35)),
+            ("50–60", Color(red: 0.95, green: 0.42, blue: 0.70)),
+            ("60–80", .gray),
+            ("80–95", Color(red: 1, green: 0.85, blue: 0.08)),
+            ("95+", Color(red: 1, green: 0.12, blue: 0.12))
+        ]
+        return HStack(spacing: 5) {
+            Text(viewModel.showDisplayLUT ? "709 IRE" : "LOG IRE")
+                .font(.appMono(.bold, size: 8))
+            ForEach(bands, id: \.0) { band in
+                VStack(spacing: 2) {
+                    RoundedRectangle(cornerRadius: 1).fill(band.1).frame(width: 24, height: 5)
+                    Text(band.0).font(.appMono(.medium, size: 7))
+                }
+            }
+        }
+        .foregroundColor(.white)
+        .padding(5)
+        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
+        .accessibilityLabel("False color exposure scale")
+    }
 
     private var cinemaFocusReticle: some View {
         let reticleColor = Color.white

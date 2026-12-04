@@ -4,8 +4,15 @@ import VideoToolbox
 import QuartzCore
 import UIKit
 
+enum AudioCodecOption: String, CaseIterable, Identifiable, Sendable {
+    case aac
+    case pcm
 
-/// AVAssetWriter — HEVC + optional AAC at a constant 24 fps.
+    var id: String { rawValue }
+    var displayName: String { self == .aac ? "AAC" : "PCM" }
+}
+
+/// AVAssetWriter — video + optional AAC or native PCM at a constant 24 fps.
 ///
 /// Capture often delivers fewer real RAW frames than target. We still write a
 /// true CFR timeline: missing slots **hold the last real frame**.
@@ -39,7 +46,7 @@ final class VideoWriter: @unchecked Sendable {
     private let maxPendingAudioSeconds = 3.0
     private var prerollAudioBuffers: [CMSampleBuffer] = []
     private let maxPrerollAudioBuffers = 256
-    private var curveType: LogCurveType = .sLog3Approx
+    private var curveType: LogCurveType = .sLog3Cine
     /// The codec the writer actually accepted. This can differ from the requested
     /// codec when VideoToolbox declines ProRes and we fall back to HEVC.
     private(set) var activeCodec: VideoCodecOption = .hevc
@@ -50,10 +57,35 @@ final class VideoWriter: @unchecked Sendable {
     var onWriterFailure: (@Sendable (String) -> Void)?
     private var didReportWriterFailure = false
     var isRecording = false
+    private var isFinalizing = false
     private(set) var droppedFrames: Int = 0
     private var backpressureEvents = 0
     private var slotCollisionDrops = 0
     private var audioDrops = 0
+    private var encodedAudioChannels = 0
+    private var selectedAudioCodec: AudioCodecOption?
+    private var pcmFormat: CMFormatDescription?
+    private var writtenPCMFormat: CapturedAudioFormat?
+    private var writtenAudioPackets = 0
+    struct CapturedAudioFormat: Hashable {
+        let channels: UInt32
+        let rate: Double
+        let bits: UInt32
+        let flags: AudioFormatFlags
+        let bytesPerFrame: UInt32
+        init(_ description: AudioStreamBasicDescription) {
+            channels = description.mChannelsPerFrame
+            rate = description.mSampleRate
+            bits = description.mBitsPerChannel
+            flags = description.mFormatFlags
+            bytesPerFrame = description.mBytesPerFrame
+        }
+        var label: String {
+            let sampleType = flags & kAudioFormatFlagIsFloat != 0 ? "float" : "integer"
+            return "\(channels)ch/\(rate)Hz/\(bits)bit \(sampleType)"
+        }
+    }
+    private var capturedAudioFormats: [CapturedAudioFormat: Int] = [:]
     private let maxRecoverableGapSlots: Int64 = 48
 
     /// Whether the writer is ready to accept a new frame without backpressure dropping.
@@ -83,7 +115,14 @@ final class VideoWriter: @unchecked Sendable {
             "writerDrops": String(droppedFrames),
             "slotCollisionDrops": String(slotCollisionDrops),
             "backpressureEvents": String(backpressureEvents),
-            "audioDrops": String(audioDrops)
+            "audioDrops": String(audioDrops),
+            "audioOutputChannels": String(selectedAudioCodec == .pcm ? Int(writtenPCMFormat?.channels ?? 0) : encodedAudioChannels),
+            "audioOutputCodec": selectedAudioCodec?.displayName ?? "off",
+            "audioOutputSampleRate": selectedAudioCodec == .pcm ? String(writtenPCMFormat?.rate ?? 0) : (encodedAudioChannels > 0 ? "48000" : "0"),
+            "audioOutputBitDepth": selectedAudioCodec == .pcm ? String(writtenPCMFormat?.bits ?? 0) : "n/a",
+            "audioOutputPCMFormat": writtenPCMFormat?.label ?? "n/a",
+            "audioWrittenPackets": String(writtenAudioPackets),
+            "audioInputFormats": capturedAudioFormats.map { "\($0.key.label): \($0.value) packets" }.sorted().joined(separator: ", ")
         ]
     }
 
@@ -94,12 +133,18 @@ final class VideoWriter: @unchecked Sendable {
         bitrate: Int = 100_000_000,
         captureClock: CMClock?,
         includeAudio: Bool = true,
-        curveType: LogCurveType = .sLog3Approx,
+        audioChannels: Int = 2,
+        audioCodec: AudioCodecOption = .aac,
+        audioSourceFormat: CMFormatDescription? = nil,
+        curveType: LogCurveType = .sLog3Cine,
         codec: VideoCodecOption = .hevc,
         orientation: UIInterfaceOrientation = .landscapeRight
     ) throws {
         lock.lock()
         defer { lock.unlock() }
+        guard !isRecording, !isFinalizing else {
+            throw NSError(domain: "OwLens", code: 100, userInfo: [NSLocalizedDescriptionKey: "A recording is already active or finalizing"])
+        }
         guard !FileManager.default.fileExists(atPath: outputURL.path) else {
             throw NSError(domain: "OwLens", code: 104, userInfo: [NSLocalizedDescriptionKey: "Recording file already exists"])
         }
@@ -110,6 +155,13 @@ final class VideoWriter: @unchecked Sendable {
         ) != .a14
 
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
+        var didStart = false
+        defer {
+            if !didStart {
+                if writer.status == .writing { writer.cancelWriting() }
+                try? FileManager.default.removeItem(at: outputURL)
+            }
+        }
         self.width = width
         self.height = height
         self.captureClock = captureClock
@@ -127,7 +179,7 @@ final class VideoWriter: @unchecked Sendable {
             switch curveType {
             case .linear:
                 profileLevel = kVTProfileLevel_HEVC_Main_AutoLevel as String
-            case .appleLog2, .sLog3Approx:
+            case .appleLog2, .sLog3Cine:
                 profileLevel = kVTProfileLevel_HEVC_Main10_AutoLevel as String
             }
 
@@ -153,7 +205,7 @@ final class VideoWriter: @unchecked Sendable {
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_Linear,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
             ]
-        case .appleLog2, .sLog3Approx:
+        case .appleLog2, .sLog3Cine:
             // AVAssetWriterInput strictly requires AVVideoTransferFunctionKey to be one of:
             // [ITU_R_2100_HLG, IEC_sRGB, SMPTE_ST_2084_PQ, Linear, ITU_R_709_2].
             // Passing custom or log transfer functions causes an NSInvalidArgumentException crash.
@@ -202,7 +254,7 @@ final class VideoWriter: @unchecked Sendable {
             switch curveType {
             case .linear:
                 profileLevel = kVTProfileLevel_HEVC_Main_AutoLevel as String
-            case .appleLog2, .sLog3Approx:
+            case .appleLog2, .sLog3Cine:
                 profileLevel = kVTProfileLevel_HEVC_Main10_AutoLevel as String
             }
             let compression: [String: Any] = [
@@ -253,13 +305,19 @@ final class VideoWriter: @unchecked Sendable {
 
         var aInput: AVAssetWriterInput?
         if includeAudio {
-            let audioSettings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 48_000,
-                AVNumberOfChannelsKey: 2,
-                AVEncoderBitRateKey: 256_000
-            ]
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+            let input: AVAssetWriterInput
+            switch audioCodec {
+            case .aac:
+                input = AVAssetWriterInput(mediaType: .audio, outputSettings: Self.aacSettings(channels: audioChannels))
+            case .pcm:
+                // MOV supports passthrough PCM. Let the first actual packet
+                // establish the format: a preview hint may be stale after
+                // an orientation or route change. No audio converter is used.
+                if let audioSourceFormat, let format = Self.nativePCMFormat(audioSourceFormat) {
+                    print("[VideoWriter] Preview PCM format: \(format.label)")
+                }
+                input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
+            }
             input.expectsMediaDataInRealTime = true
             guard writer.canAdd(input) else {
                 throw NSError(domain: "OwLens", code: 105, userInfo: [NSLocalizedDescriptionKey: "Cannot configure the requested audio track"])
@@ -297,6 +355,7 @@ final class VideoWriter: @unchecked Sendable {
         guard writer.startWriting() else {
             throw writer.error ?? NSError(domain: "RawLogCam", code: 11, userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter failed to start"])
         }
+        didStart = true
         gyroRecorder.start(orientation: orientation, fps: fps)
 
         self.assetWriter = writer
@@ -313,6 +372,12 @@ final class VideoWriter: @unchecked Sendable {
         self.backpressureEvents = 0
         self.slotCollisionDrops = 0
         self.audioDrops = 0
+        self.selectedAudioCodec = includeAudio ? audioCodec : nil
+        self.encodedAudioChannels = includeAudio && audioCodec == .aac ? max(1, min(2, audioChannels)) : 0
+        self.pcmFormat = nil
+        self.writtenPCMFormat = nil
+        self.writtenAudioPackets = 0
+        self.capturedAudioFormats.removeAll(keepingCapacity: true)
         self.sessionStartTime = .invalid
         self.lastVideoPTS = .invalid
         self.lastAudioEndPTS = .invalid
@@ -327,6 +392,38 @@ final class VideoWriter: @unchecked Sendable {
         self.isRecording = true
 
         print("[VideoWriter] CFR \(Int(fps))fps \(width)x\(height) codec=\(resolvedCodec.displayName) bitrate=\(bitrate) orientation=\(orientation.rawValue)")
+    }
+
+    static func aacSettings(channels: Int) -> [String: Any] {
+        let count = max(1, min(2, channels))
+        return [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: count,
+            AVEncoderBitRateKey: count == 2 ? 256_000 : 128_000
+        ]
+    }
+
+    /// Only capture-delivered LPCM with a valid precision/rate is eligible for
+    /// passthrough. MOV receives the existing sample data, not a synthetic
+    /// 24-bit or resampled 48 kHz version of that data.
+    static func nativePCMFormat(_ description: CMFormatDescription) -> CapturedAudioFormat? {
+        guard let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
+              asbd.mFormatID == kAudioFormatLinearPCM,
+              asbd.mSampleRate.isFinite, asbd.mSampleRate > 0,
+              asbd.mChannelsPerFrame > 0, asbd.mBitsPerChannel > 0,
+              asbd.mBytesPerFrame > 0 else { return nil }
+        return CapturedAudioFormat(asbd)
+    }
+
+    private func appendAudioPacketLocked(_ buffer: CMSampleBuffer, to input: AVAssetWriterInput) -> Bool {
+        guard input.append(buffer) else { return false }
+        writtenAudioPackets += 1
+        if selectedAudioCodec == .pcm, writtenPCMFormat == nil,
+           let description = CMSampleBufferGetFormatDescription(buffer) {
+            writtenPCMFormat = Self.nativePCMFormat(description)
+        }
+        return true
     }
 
     private func reportFailureLocked() {
@@ -406,13 +503,13 @@ final class VideoWriter: @unchecked Sendable {
             if end > videoEnd {
                 guard trimFinalBuffer, input.isReadyForMoreMediaData else { break }
                 if let trimmed = Self.trimAudioBuffer(buffer, end: videoEnd) {
-                    if input.append(trimmed) { drainedCount += 1 }
+                    if appendAudioPacketLocked(trimmed, to: input) { drainedCount += 1 }
                 } else {
                     drainedCount += 1
                 }
                 break
             }
-            guard input.isReadyForMoreMediaData, input.append(buffer) else { break }
+            guard input.isReadyForMoreMediaData, appendAudioPacketLocked(buffer, to: input) else { break }
             drainedCount += 1
         }
         if drainedCount > 0 {
@@ -438,7 +535,7 @@ final class VideoWriter: @unchecked Sendable {
         lastDiskCheckTime = now
         guard let outputURL = assetWriter?.outputURL else { return true }
         do {
-            let values = try outputURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            let values = try outputURL.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             if let available = values.volumeAvailableCapacityForImportantUsage {
                 // If less than 500 MB left, notify handler to stop recording safely and refuse further frames
                 if available <= 500 * 1024 * 1024 {
@@ -491,7 +588,7 @@ final class VideoWriter: @unchecked Sendable {
                 lock.unlock()
                 usleep(3000) // 3ms sleep outside lock
                 lock.lock()
-                guard isRecording, videoInput != nil, pixelBufferAdaptor != nil else {
+                guard isRecording, !didReportWriterFailure, videoInput === input, pixelBufferAdaptor === adaptor else {
                     droppedFrames += 1
                     return false
                 }
@@ -573,7 +670,7 @@ final class VideoWriter: @unchecked Sendable {
             lock.unlock()
             usleep(2000) // 2ms sleep outside lock
             lock.lock()
-            guard isRecording, videoInput != nil, pixelBufferAdaptor != nil else {
+            guard isRecording, !didReportWriterFailure, videoInput === input, pixelBufferAdaptor === adaptor else {
                 droppedFrames += 1
                 return false
             }
@@ -591,7 +688,7 @@ final class VideoWriter: @unchecked Sendable {
                     lock.unlock()
                     usleep(1500)
                     lock.lock()
-                    guard isRecording, videoInput != nil, pixelBufferAdaptor != nil else { return false }
+                    guard isRecording, !didReportWriterFailure, videoInput === input, pixelBufferAdaptor === adaptor else { return false }
                     holdSpin += 1
                 }
                 guard input.isReadyForMoreMediaData else {
@@ -660,16 +757,18 @@ final class VideoWriter: @unchecked Sendable {
             )
             guard bbStatus == noErr, let bb = blockBuffer else { break }
 
-            cammData.withUnsafeBytes { rawBuffer in
+            let copyStatus = cammData.withUnsafeBytes { rawBuffer -> OSStatus in
                 if let ptr = rawBuffer.baseAddress {
-                    CMBlockBufferReplaceDataBytes(
+                    return CMBlockBufferReplaceDataBytes(
                         with: ptr,
                         blockBuffer: bb,
                         offsetIntoDestination: 0,
                         dataLength: cammData.count
                     )
                 }
+                return -1
             }
+            guard copyStatus == noErr else { break }
 
             let samplePTS = CMTime(seconds: sample.timeMs / 1000.0, preferredTimescale: 24000)
             let duration = CMTime(value: 10, timescale: 1000)
@@ -698,9 +797,19 @@ final class VideoWriter: @unchecked Sendable {
         lock.lock()
         defer { reportFailureLocked(); lock.unlock() }
 
-        guard isRecording, audioInput != nil,
+        // A capture stall may still have valid trailing audio for frames already
+        // written. Accept it while the writer remains healthy and trim at finish.
+        guard isRecording, assetWriter?.status == .writing, audioInput != nil,
               CMSampleBufferDataIsReady(sampleBuffer),
               CMSampleBufferGetPresentationTimeStamp(sampleBuffer).isNumeric else { return false }
+
+        // Measure the actual incoming PCM format, not just the writer's
+        // channel count (a mono source can be encoded into a stereo file).
+        if let format = CMSampleBufferGetFormatDescription(sampleBuffer),
+           let description = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee {
+            let captured = CapturedAudioFormat(description)
+            capturedAudioFormats[captured, default: 0] += 1
+        }
 
         if !hasStartedSession {
             if prerollAudioBuffers.count == maxPrerollAudioBuffers {
@@ -715,7 +824,7 @@ final class VideoWriter: @unchecked Sendable {
     }
 
     private func enqueueRetimedAudioLocked(_ source: CMSampleBuffer) -> Bool {
-        guard audioInput != nil, sessionStartTime.isNumeric else { return false }
+        guard audioInput != nil, assetWriter?.status == .writing, sessionStartTime.isNumeric else { return false }
         let sourceEnd = Self.audioEndTime(source)
         guard sourceEnd.isNumeric else { audioDrops += 1; return false }
         let earliest = lastAudioEndPTS.isNumeric
@@ -728,18 +837,38 @@ final class VideoWriter: @unchecked Sendable {
             return false
         }
 
+        if selectedAudioCodec == .pcm {
+            // A single MOV track has a fixed PCM format. Preserve the native
+            // precision and channel layout by stopping on incompatible input
+            // rather than converting or appending incorrectly described bytes.
+            guard let format = CMSampleBufferGetFormatDescription(buffer),
+                  let nativeFormat = Self.nativePCMFormat(format),
+                  pcmFormat.map({ CMFormatDescriptionEqual($0, otherFormatDescription: format) }) ?? true else {
+                audioDrops += 1
+                if !didReportWriterFailure {
+                    didReportWriterFailure = true
+                    onWriterFailure?("Native PCM input format changed or is unsupported; recording stopped to preserve audio.")
+                }
+                return false
+            }
+            if pcmFormat == nil {
+                pcmFormat = format
+                print("[VideoWriter] Native PCM passthrough: \(nativeFormat.label)")
+            }
+        }
+
         var count: CMItemCount = 0
         guard CMSampleBufferGetSampleTimingInfoArray(buffer, entryCount: 0, arrayToFill: nil,
-                                                     entriesNeededOut: &count) == noErr, count > 0 else { return false }
+                                                     entriesNeededOut: &count) == noErr, count > 0 else { audioDrops += 1; return false }
         var timings = Array(repeating: CMSampleTimingInfo(duration: .invalid,
                             presentationTimeStamp: .invalid, decodeTimeStamp: .invalid), count: count)
         guard CMSampleBufferGetSampleTimingInfoArray(buffer, entryCount: count, arrayToFill: &timings,
-                                                     entriesNeededOut: nil) == noErr else { return false }
+                                                     entriesNeededOut: nil) == noErr else { audioDrops += 1; return false }
 
         var previousPTS = CMTime.invalid
         for index in timings.indices {
             let pts = CMTimeSubtract(timings[index].presentationTimeStamp, sessionStartTime)
-            guard pts.isNumeric, pts >= .zero, !previousPTS.isNumeric || pts > previousPTS else { return false }
+            guard pts.isNumeric, pts >= .zero, !previousPTS.isNumeric || pts > previousPTS else { audioDrops += 1; return false }
             timings[index].presentationTimeStamp = pts
             if timings[index].decodeTimeStamp.isNumeric {
                 timings[index].decodeTimeStamp = CMTimeSubtract(timings[index].decodeTimeStamp, sessionStartTime)
@@ -751,7 +880,7 @@ final class VideoWriter: @unchecked Sendable {
         guard CMSampleBufferCreateCopyWithNewTiming(
             allocator: kCFAllocatorDefault, sampleBuffer: buffer,
             sampleTimingEntryCount: count, sampleTimingArray: &timings, sampleBufferOut: &retimed
-        ) == noErr, let retimed else { return false }
+        ) == noErr, let retimed else { audioDrops += 1; return false }
 
         let end = Self.audioEndTime(retimed)
         guard end.isNumeric else { audioDrops += 1; return false }
@@ -772,15 +901,16 @@ final class VideoWriter: @unchecked Sendable {
         return true
     }
 
-    func finish(completion: @Sendable @escaping (URL?, Error?) -> Void) {
+    func finish(completion: @Sendable @escaping (URL?, Error?, Bool) -> Void) {
         lock.lock()
         guard isRecording else {
             lock.unlock()
-            completion(nil, NSError(domain: "OwLens", code: 100, userInfo: [NSLocalizedDescriptionKey: "Recording was not active"]))
+            completion(nil, NSError(domain: "OwLens", code: 100, userInfo: [NSLocalizedDescriptionKey: "Recording was not active"]), false)
             return
         }
 
         isRecording = false
+        isFinalizing = true
 
         // Tail freeze elimination:
         // Video track duration ends at lastVideoPTS + 1 nominal frame.
@@ -794,6 +924,7 @@ final class VideoWriter: @unchecked Sendable {
             videoEndTime = .invalid
         }
 
+        var undrainedAudioPackets = 0
         if videoEndTime.isNumeric {
             let deadline = CACurrentMediaTime() + 0.25
             while let first = pendingAudioBuffers.first,
@@ -804,7 +935,8 @@ final class VideoWriter: @unchecked Sendable {
                 if CACurrentMediaTime() >= deadline { break }
                 if pendingAudioBuffers.count == before { usleep(2000) }
             }
-            audioDrops += pendingAudioBuffers.filter { CMSampleBufferGetPresentationTimeStamp($0) < videoEndTime }.count
+            undrainedAudioPackets = pendingAudioBuffers.filter { CMSampleBufferGetPresentationTimeStamp($0) < videoEndTime }.count
+            audioDrops += undrainedAudioPackets
         }
         pendingAudioBuffers.removeAll()
         prerollAudioBuffers.removeAll()
@@ -827,6 +959,14 @@ final class VideoWriter: @unchecked Sendable {
         let drops = droppedFrames
         let stalls = backpressureEvents
         let lostAudio = audioDrops
+        let audioError: Error?
+        if selectedAudioCodec != nil && writtenAudioPackets == 0 {
+            audioError = NSError(domain: "OwLens", code: 118, userInfo: [NSLocalizedDescriptionKey: "No audio packets were written; recording preserved in Files"])
+        } else if undrainedAudioPackets > 0 {
+            audioError = NSError(domain: "OwLens", code: 119, userInfo: [NSLocalizedDescriptionKey: "Some audio could not be finalized; recording preserved in Files"])
+        } else {
+            audioError = nil
+        }
         let fps = targetFPS
         let videoDurationSeconds = (videoEndTime.isValid && videoEndTime.seconds > 0) ? videoEndTime.seconds : (Double(total) / fps)
 
@@ -838,6 +978,8 @@ final class VideoWriter: @unchecked Sendable {
             if gyroRecorder.pendingSamples(upToElapsedSeconds: gyroEnd).isEmpty || CACurrentMediaTime() >= gyroDeadline { break }
             usleep(2000)
         }
+
+        let gyroCoverage = gyroRecorder.embeddedGyroCoverage(upToElapsedSeconds: gyroEnd)
 
         if let writer = assetWriter, writer.status == .writing, videoEndTime.isValid {
             writer.endSession(atSourceTime: videoEndTime)
@@ -851,7 +993,8 @@ final class VideoWriter: @unchecked Sendable {
         // invoking completion (which would hang the caller).
         guard let writer else {
             gyroRecorder.stop()
-            completion(nil, NSError(domain: "OwLens", code: 101, userInfo: [NSLocalizedDescriptionKey: "No active asset writer"]))
+            clearFinalizedWriter()
+            completion(nil, NSError(domain: "OwLens", code: 101, userInfo: [NSLocalizedDescriptionKey: "No active asset writer"]), false)
             return
         }
 
@@ -862,7 +1005,8 @@ final class VideoWriter: @unchecked Sendable {
             if let url {
                 try? FileManager.default.removeItem(at: url)
             }
-            completion(nil, NSError(domain: "OwLens", code: 102, userInfo: [NSLocalizedDescriptionKey: "Recording ended with no frames"]))
+            clearFinalizedWriter()
+            completion(nil, NSError(domain: "OwLens", code: 102, userInfo: [NSLocalizedDescriptionKey: "Recording ended with no frames"]), false)
             return
         }
         guard writer.status == .writing else {
@@ -870,7 +1014,8 @@ final class VideoWriter: @unchecked Sendable {
             let writerError = writer.error ?? NSError(domain: "OwLens", code: 103, userInfo: [
                 NSLocalizedDescriptionKey: "Video writer failed to finalize file"
             ])
-            completion(url, Self.combinedFinalizationError(writerError, motionError))
+            clearFinalizedWriter()
+            completion(url, Self.combinedFinalizationError(writerError, motionError), false)
             return
         }
         vIn?.markAsFinished()
@@ -887,13 +1032,32 @@ final class VideoWriter: @unchecked Sendable {
             if status != .completed {
                 let err = boxedWriter.value.error ?? NSError(domain: "OwLens", code: 103, userInfo: [NSLocalizedDescriptionKey: "Video writer failed to finalize file"])
                 print("[VideoWriter] Error: \(err)")
-                completion(outputURL, Self.combinedFinalizationError(err, motionError))
+                self.clearFinalizedWriter()
+                completion(outputURL, Self.combinedFinalizationError(err, motionError), false)
             } else {
-                Self.patchMebxToCamm(at: outputURL)
-
-                completion(url, motionError)
+                let complete = gyroCoverage.expected > 0 && gyroCoverage.accepted == gyroCoverage.expected &&
+                    Self.patchMebxToCamm(at: outputURL, minimumSampleCount: gyroCoverage.expected)
+                let finalError = audioError.map { Self.combinedFinalizationError($0, motionError) } ?? motionError
+                self.clearFinalizedWriter()
+                completion(url, finalError, complete)
             }
         }
+    }
+
+    /// Release the previous session before allowing the next recording to start.
+    /// Keep performance counters intact for the completion callback's diagnostics.
+    private func clearFinalizedWriter() {
+        lock.lock()
+        defer { lock.unlock() }
+        assetWriter = nil
+        videoInput = nil
+        audioInput = nil
+        metadataInput = nil
+        metadataFormatDesc = nil
+        pixelBufferAdaptor = nil
+        pcmFormat = nil
+        hasStartedWriterTimeline = false
+        isFinalizing = false
     }
 
     /// Finalization has stopped sampling. Preserve it before clearing the recorder,
@@ -938,8 +1102,9 @@ final class VideoWriter: @unchecked Sendable {
     /// in the metadata track's 'stsd' box with 'camm' (Google Camera Motion Metadata).
     /// This enables standard Gyroflow and DaVinci Resolve OpenFX plugin to natively detect
     /// and parse the embedded gyroscope stream with zero external sidecar files.
-    static func patchMebxToCamm(at url: URL) {
-        guard let file = try? FileHandle(forUpdating: url) else { return }
+    @discardableResult
+    static func patchMebxToCamm(at url: URL, minimumSampleCount: Int) -> Bool {
+        guard let file = try? FileHandle(forUpdating: url) else { return false }
         defer { try? file.close() }
 
         func fourCC(_ text: String) -> UInt32 {
@@ -975,8 +1140,8 @@ final class VideoWriter: @unchecked Sendable {
             return Box(type: type, body: offset + headerSize, end: offset + size)
         }
 
-        let mebx = fourCC("mebx")
-        func findEntry(from start: UInt64, through limit: UInt64, path: ArraySlice<UInt32>) throws -> UInt64? {
+        let mebx = fourCC("mebx"), camm = fourCC("camm")
+        func findEntry(from start: UInt64, through limit: UInt64, path: ArraySlice<UInt32>) throws -> (offset: UInt64, samples: Int)? {
             if let child = path.first {
                 var offset = start
                 while let atom = try box(at: offset, through: limit) {
@@ -986,28 +1151,87 @@ final class VideoWriter: @unchecked Sendable {
                     }
                     offset = atom.end
                 }
-            } else if limit - start >= 8, let header = try read(at: start, count: 8) {
-                let count = header.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self)) }
-                var offset = start + 8
-                for _ in 0..<count {
-                    guard let entry = try box(at: offset, through: limit) else { return nil }
-                    if entry.type == mebx && entry.end - entry.body >= 8 { return offset + 4 }
-                    offset = entry.end
+            } else {
+                // Inspect the stsd and stsz in the same sample table. A tag
+                // alone is not proof that the movie contains motion samples.
+                var cursor = start
+                var entryOffset: UInt64?
+                var sampleCount = 0
+                while let atom = try box(at: cursor, through: limit) {
+                    if atom.type == fourCC("stsd"), atom.end - atom.body >= 8,
+                       let header = try read(at: atom.body, count: 8) {
+                        let count = header.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self)) }
+                        var offset = atom.body + 8
+                        for _ in 0..<count {
+                            guard let entry = try box(at: offset, through: atom.end) else { return nil }
+                            if (entry.type == mebx || entry.type == camm), entry.end - entry.body >= 8 {
+                                entryOffset = offset + 4
+                                break
+                            }
+                            offset = entry.end
+                        }
+                    } else if atom.type == fourCC("stsz"), atom.end - atom.body >= 12,
+                              let header = try read(at: atom.body, count: 12) {
+                        let sampleSize = header.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self)) }
+                        let count = header.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self)) }
+                        // The writer generates only 16-byte gyro packets. For
+                        // variable-size tables verify the entries actually fit.
+                        if sampleSize == 16 {
+                            sampleCount = Int(count)
+                        } else if sampleSize == 0, UInt64(count) * 4 <= atom.end - atom.body - 12 {
+                            var remaining = Int(count)
+                            var position = atom.body + 12
+                            var valid = true
+                            while remaining > 0 {
+                                let batch = min(remaining, 1024)
+                                guard let sizes = try read(at: position, count: batch * 4),
+                                      sizes.withUnsafeBytes({ bytes in
+                                          (0..<batch).allSatisfy { UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: $0 * 4, as: UInt32.self)) == 16 }
+                                      }) else { valid = false; break }
+                                remaining -= batch
+                                position += UInt64(batch * 4)
+                            }
+                            if valid { sampleCount = Int(count) }
+                        }
+                    }
+                    cursor = atom.end
                 }
+                if let entryOffset { return (entryOffset, sampleCount) }
             }
             return nil
         }
 
         do {
             let size = try file.seekToEnd()
-            let path = ["moov", "trak", "mdia", "minf", "stbl", "stsd"].map(fourCC)
-            if let offset = try findEntry(from: 0, through: size, path: path[...]) {
-                try file.seek(toOffset: offset)
-                try file.write(contentsOf: Data("camm".utf8))
-            }
+            let path = ["moov", "trak", "mdia", "minf", "stbl"].map(fourCC)
+            guard minimumSampleCount > 0,
+                  let found = try findEntry(from: 0, through: size, path: path[...]),
+                  found.samples >= minimumSampleCount else { return false }
+            try file.seek(toOffset: found.offset)
+            try file.write(contentsOf: Data("camm".utf8))
+            try file.synchronize()
+            return try read(at: found.offset, count: 4) == Data("camm".utf8)
         } catch {
             print("[VideoWriter] Could not tag CAMM metadata: \(error.localizedDescription)")
+            return false
         }
+    }
+
+    /// Validate the encoder's final format rather than assuming it honored
+    /// the pixel-buffer attachments. S-Gamut3.Cine/S-Log3 are custom RGB
+    /// characteristics, with BT.2020 NCL used only to pack video-range YCbCr.
+    static func hasCompatibleCineColorSignaling(_ format: CMFormatDescription) -> Bool {
+        let properties = CMFormatDescriptionGetExtensions(format) as NSDictionary? ?? [:]
+        let primaries = properties[kCMFormatDescriptionExtension_ColorPrimaries] as? String
+        let transfer = properties[kCMFormatDescriptionExtension_TransferFunction] as? String
+        let matrix = properties[kCMFormatDescriptionExtension_YCbCrMatrix] as? String
+        let fullRange = (properties[kCMFormatDescriptionExtension_FullRangeVideo] as? NSNumber)?.boolValue ?? false
+        // CoreMedia returns no string for the H.273 unspecified code point.
+        // Unknown textual values are also unspecified, not a substitute gamut.
+        let primariesCode = CVColorPrimariesGetIntegerCodePointForString(primaries.map { $0 as CFString })
+        let transferCode = CVTransferFunctionGetIntegerCodePointForString(transfer.map { $0 as CFString })
+        return primariesCode == 2 && transferCode == 2 &&
+            matrix == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) && !fullRange
     }
 
     private static func makeMetadataItems(
@@ -1019,16 +1243,8 @@ final class VideoWriter: @unchecked Sendable {
     ) -> [AVMetadataItem] {
         var items: [AVMetadataItem] = []
 
-        let gamut: String
-        switch curveType {
-        case .appleLog2:
-            gamut = "Apple Wide Gamut"
-        case .sLog3Approx:
-            gamut = "ITU-R BT.2020"
-        case .linear:
-            gamut = "Rec.709"
-        }
-        let gamma = curveType.displayName
+        let gamut = curveType.gamutName
+        let gamma = curveType.gammaName
 
         // 1. Common Description
         let desc = AVMutableMetadataItem()
@@ -1048,7 +1264,7 @@ final class VideoWriter: @unchecked Sendable {
         let software = AVMutableMetadataItem()
         software.keySpace = .quickTimeUserData
         software.key = AVMetadataKey.quickTimeUserDataKeySoftware as (NSCopying & NSObjectProtocol)
-        software.value = "OwLens Cinema Camera v2.1.6" as (NSCopying & NSObjectProtocol)
+        software.value = "OwLens Cinema Camera \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")" as (NSCopying & NSObjectProtocol)
         items.append(software)
 
         // 4. QuickTime Make
@@ -1069,7 +1285,8 @@ final class VideoWriter: @unchecked Sendable {
         let comment = AVMutableMetadataItem()
         comment.keySpace = .quickTimeUserData
         comment.key = AVMetadataKey.quickTimeUserDataKeyComment as (NSCopying & NSObjectProtocol)
-        comment.value = "Color Space: \(gamut) | Gamma: \(gamma) | Frame Rate: \(Int(fps)) fps | Format: \(width)x\(height) \(codec.displayName)" as (NSCopying & NSObjectProtocol)
+        let transport = curveType == .linear ? "" : " | YCbCr: BT.2020 NCL | Data Levels: Video (normalized log)"
+        comment.value = "Color Space: \(gamut) | Gamma: \(gamma)\(transport) | Frame Rate: \(Int(fps)) fps | Format: \(width)x\(height) \(codec.displayName)" as (NSCopying & NSObjectProtocol)
         items.append(comment)
 
         return items

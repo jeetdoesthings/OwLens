@@ -31,15 +31,17 @@ static inline float sampleBayerRaw(texture2d<float, access::read> tex, int maxW,
     else if (px > maxW) px = 2 * maxW - px;
     if (py < 0) py = -py;
     else if (py > maxH) py = 2 * maxH - py;
-    return tex.read(uint2(px, py)).r;
+    // A single reflection is sufficient for the normal ±2 taps on sensors
+    // at least three pixels wide/high. Clamp degenerate test textures too.
+    return tex.read(uint2(clamp(px, 0, maxW), clamp(py, 0, maxH))).r;
 }
 
-kernel void correctDefectPixelsBayer(
-    texture2d<float, access::read>  src [[texture(0)]],
-    texture2d<float, access::write> dst [[texture(1)]],
-    constant DebayerParams &params [[buffer(0)]],
-    constant DefectPixelParams &noise [[buffer(1)]],
-    uint2 gid [[thread_position_in_grid]])
+static inline void correctDefectPixelsBody(
+    texture2d<float, access::read> src,
+    texture2d<float, access::write> dst,
+    constant DebayerParams &params,
+    constant DefectPixelParams &noise,
+    uint2 gid)
 {
     if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
 
@@ -105,6 +107,29 @@ kernel void correctDefectPixelsBayer(
     correction *= 1.0f - smoothstep(0.45f, 0.80f, signalNorm);
     float out = mix(center, median, correction);
     dst.write(float4(out, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void correctDefectPixelsBayer(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant DebayerParams &params [[buffer(0)]],
+    constant DefectPixelParams &noise [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    correctDefectPixelsBody(src, dst, params, noise, gid);
+}
+
+// Absolute Bayer coordinates and full-sized source/destination preserve
+// reflection, correction arithmetic and the R16Unorm quantization boundary.
+kernel void correctDefectPixelsRegion(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant DebayerParams &params [[buffer(0)]],
+    constant DefectPixelParams &noise [[buffer(1)]],
+    constant uint2 &origin [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    correctDefectPixelsBody(src, dst, params, noise, gid + origin);
 }
 
 // True 2x2 CFA-preserving binning: preserves RGGB/GRBG/GBRG/BGGR phase
@@ -274,14 +299,12 @@ static inline BayerNeighborhood fetchBayerNeighborhood(texture2d<float, access::
 // Eliminates intermediate passes and ~196 MB/frame of memory traffic.
 // Log encoding happens later, after crop/scale and scene-linear sharpening.
 // ──────────────────────────────────────────────────────────────────────
-kernel void debayerFusedLog(
-    texture2d<float, access::read>   rawTexture [[texture(0)]],
-    texture2d<float, access::write>  outTexture [[texture(1)]],
-    texture2d<float, access::sample> gainMapTexture [[texture(2)]],
-    constant FusedParams &params   [[buffer(0)]],
-    constant LSCParams &lsc       [[buffer(1)]],
-    constant float3x3 &colorMatrix [[buffer(2)]],
-    uint2 gid [[thread_position_in_grid]])
+static inline void debayerFusedBody(
+    texture2d<float, access::read> rawTexture,
+    texture2d<float, access::write> outTexture,
+    texture2d<float, access::sample> gainMapTexture,
+    constant FusedParams &params, constant LSCParams &lsc,
+    constant float3x3 &colorMatrix, uint2 gid)
 {
     if (gid.x >= outTexture.get_width() || gid.y >= outTexture.get_height()) return;
 
@@ -418,7 +441,8 @@ kernel void debayerFusedLog(
         // a changing largest RGB channel from pumping highlight brightness.
         float3 weights = params.curveType == 3
             ? float3(0.270410f, 0.816097f, -0.086507f)
-            : (params.curveType == 2 ? float3(0.2627f, 0.6780f, 0.0593f) : float3(0.2126f, 0.7152f, 0.0722f));
+            : (params.curveType == 4 ? float3(0.215075820f, 0.885068502f, -0.100144322f)
+            : float3(0.2126f, 0.7152f, 0.0722f));
         float lum = max(0.0f, dot(rgb, weights));
         rgb = mix(rgb, float3(lum), desat);
     }
@@ -431,6 +455,29 @@ kernel void debayerFusedLog(
     // Keeping this pass linear means the OETF always receives true scene reflectance
     // (18% gray = 0.18), with no artificial tinting or sharpening.
     outTexture.write(float4(rgb * lsc.outputScale, alpha), gid);
+}
+
+kernel void debayerFusedLog(
+    texture2d<float, access::read> rawTexture [[texture(0)]],
+    texture2d<float, access::write> outTexture [[texture(1)]],
+    texture2d<float, access::sample> gainMapTexture [[texture(2)]],
+    constant FusedParams &params [[buffer(0)]], constant LSCParams &lsc [[buffer(1)]],
+    constant float3x3 &colorMatrix [[buffer(2)]], uint2 gid [[thread_position_in_grid]])
+{
+    debayerFusedBody(rawTexture, outTexture, gainMapTexture, params, lsc, colorMatrix, gid);
+}
+
+// Keep the full sensor texture and absolute coordinates: CFA parity, gain
+// map UVs, optical shading and boundary reflection remain unchanged.
+kernel void debayerFusedRegion(
+    texture2d<float, access::read> rawTexture [[texture(0)]],
+    texture2d<float, access::write> outTexture [[texture(1)]],
+    texture2d<float, access::sample> gainMapTexture [[texture(2)]],
+    constant FusedParams &params [[buffer(0)]], constant LSCParams &lsc [[buffer(1)]],
+    constant float3x3 &colorMatrix [[buffer(2)]], constant uint2 &origin [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    debayerFusedBody(rawTexture, outTexture, gainMapTexture, params, lsc, colorMatrix, gid + origin);
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -490,7 +537,8 @@ kernel void convertRgbTo420YpCbCr10(
         p11 = srcRGB.read(uint2(min(baseX + 1u, srcW - 1u), min(baseY + 1u, srcH - 1u))).rgb;
     }
 
-    // ITU-R BT.2020 non-constant luminance luma:
+    // BT.2020 NCL Y'CbCr transport for every log RGB gamut. The
+    // coefficients describe packing, not the scene RGB primaries.
     constexpr float3 wY = float3(0.2627f, 0.6780f, 0.0593f);
     float y00 = dot(p00, wY);
     float y10 = dot(p10, wY);
@@ -636,6 +684,11 @@ struct DisplayUniforms {
     int  showDisplayLUT;
     int  curveType;
     int  flip180;
+    float zebraThreshold;
+    int peakingColor;
+    int peakingSensitivity;
+    int falseColor;
+    float magnification;
 };
 
 // Alpha stores the inverse sensor clipping mask. Unlike RGB, it must not be
@@ -669,6 +722,10 @@ fragment float4 displayFragment(
     if (uniforms.flip180 != 0) {
         uv = 1.0f - uv;
     }
+    float magnification = max(1.0f, uniforms.magnification);
+    if (magnification > 1.0f) {
+        uv = (uv - 0.5f) / magnification + 0.5f;
+    }
     
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     float4 color = tex.sample(s, uv);
@@ -676,7 +733,7 @@ fragment float4 displayFragment(
     float clipStrength = 0.0f;
     if (uniforms.showClipping > 0) {
         float2 sourceSize = float2(tex.get_width(), tex.get_height());
-        float2 footprint = sourceSize / float2(uniforms.destSize);
+        float2 footprint = sourceSize / (float2(uniforms.destSize) * magnification);
         float maskAlpha = color.a <= 0.0f ? 0.0f : minimumClippingAlpha(tex, uv * sourceSize, footprint);
         clipStrength = saturate(1.0f - min(color.a, maskAlpha));
         // Also catch clipping at the actual encoded ceiling, independently
@@ -696,9 +753,8 @@ fragment float4 displayFragment(
     // The recording texture is never modified.
     if (uniforms.showDisplayLUT > 0) {
         float3 linear;
-        if (uniforms.curveType == 2) {
-            // Inverse S-Log3 OETF. This app stores that transfer curve in a
-            // BT.2020 container, not Sony S-Gamut3.Cine.
+        if (uniforms.curveType == 4) {
+            // Inverse Sony S-Log3 transfer function.
             constexpr float log2_10 = 3.32192809489f;
             for (int i = 0; i < 3; ++i) {
                 float p = finalColor[i];
@@ -737,8 +793,16 @@ fragment float4 displayFragment(
             float3(-0.519020f,  1.314662f, -0.191214f),
             float3(-0.188261f, -0.189652f,  1.234839f)
         );
+        // S-Gamut3.Cine D65 -> Rec.709 D65, from Sony's published xy primaries.
+        const float3x3 sgamut3CineTo709 = float3x3(
+            float3(1.626947410f, -0.178515527f, -0.044436115f),
+            float3(-0.540138539f, 1.417940927f, -0.195919966f),
+            float3(-0.086808871f, -0.239425400f, 1.240356081f)
+        );
         float3 rgb709;
-        if (uniforms.curveType == 3) {
+        if (uniforms.curveType == 4) {
+            rgb709 = sgamut3CineTo709 * linear;
+        } else if (uniforms.curveType == 3) {
             rgb709 = appleWideGamutTo709 * linear;
         } else if (uniforms.curveType == 0) {
             rgb709 = linear;
@@ -762,6 +826,30 @@ fragment float4 displayFragment(
         }
     }
 
+    // Exposure aids measure the displayed signal (Log or Rec.709). Sensor
+    // clipping and encoded/display ceilings above remain independent warnings.
+    if (uniforms.falseColor > 0 || (uniforms.showClipping > 0 && uniforms.zebraThreshold < 1.0f)) {
+        float3 lumaWeights = (uniforms.showDisplayLUT > 0 || uniforms.curveType == 0)
+            ? float3(0.2126f, 0.7152f, 0.0722f) : float3(0.2627f, 0.6780f, 0.0593f);
+        float luma = dot(saturate(finalColor), lumaWeights);
+        if (uniforms.showClipping > 0 && uniforms.zebraThreshold < 1.0f) {
+            float threshold = saturate(uniforms.zebraThreshold);
+            clipStrength = max(clipStrength, smoothstep(max(0.0f, threshold - 0.005f),
+                                                        threshold + 0.005f, luma));
+        }
+        if (uniforms.falseColor > 0) {
+            // Discrete signal-level bands, matched by the viewfinder legend.
+            if      (luma < 0.05f) finalColor = float3(0.38f, 0.10f, 0.65f);
+            else if (luma < 0.15f) finalColor = float3(0.10f, 0.35f, 0.95f);
+            else if (luma < 0.40f) finalColor = float3(luma);
+            else if (luma < 0.50f) finalColor = float3(0.10f, 0.80f, 0.35f);
+            else if (luma < 0.60f) finalColor = float3(0.95f, 0.42f, 0.70f);
+            else if (luma < 0.80f) finalColor = float3(luma);
+            else if (luma < 0.95f) finalColor = float3(1.0f, 0.85f, 0.08f);
+            else                   finalColor = float3(1.0f, 0.12f, 0.12f);
+        }
+    }
+
     // ── Cinema Diagonal Zebra Stripes for Highlight Clipping ──
     float3 zebraColor = float3(1.0f, 0.15f, 0.15f);
     float zebraAlpha = 0.0f;
@@ -775,7 +863,10 @@ fragment float4 displayFragment(
     // ── Cinema 3x3 Sobel Focus Peaking ──
     // Minimal, ultra-precise cinema focus peaking that detects high-frequency optical
     // edges on in-focus focal planes without flooding textures, surfaces, or noise.
-    float3 peakColor = float3(0.0f, 1.0f, 0.25f); // Cinema Neon Green
+    float3 peakColor = float3(0.0f, 1.0f, 0.25f);
+    if (uniforms.peakingColor == 1) peakColor = float3(1.0f, 0.1f, 0.1f);
+    else if (uniforms.peakingColor == 2) peakColor = float3(1.0f);
+    else if (uniforms.peakingColor == 3) peakColor = float3(1.0f, 0.9f, 0.05f);
     float peakAlpha = 0.0f;
     if (uniforms.showFocusPeaking > 0) {
         // Tight single-pixel sampling at source texture resolution ensures
@@ -802,7 +893,9 @@ fragment float4 displayFragment(
 
         // Minimalist threshold: rejects surfaces, soft gradients, and noise,
         // delivering delicate hairline outlines strictly on critical focus edges.
-        float peakStrength = smoothstep(0.08f, 0.24f, normEdge);
+        float sensitivityScale = uniforms.peakingSensitivity == 0 ? 1.5f
+                               : (uniforms.peakingSensitivity == 2 ? 0.65f : 1.0f);
+        float peakStrength = smoothstep(0.08f * sensitivityScale, 0.24f * sensitivityScale, normEdge);
         peakAlpha = peakStrength * peakStrength * 0.85f;
     }
 

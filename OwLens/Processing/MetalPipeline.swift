@@ -60,13 +60,16 @@ struct WhiteBalanceParams {
         SIMD3<Float>(-0.0437, -0.0852,  1.0643)  // column 2
     )
 
-    /// Calibrated CCM mapping white-balanced iPhone Sony Bayer sensor RGB to Sony S-Gamut3.Cine container (D65).
-    /// Preserves neutral white balance (row sums equal 1.0).
-    static let defaultSensorToSGamut3Cine = simd_float3x3(
-        SIMD3<Float>( 0.8955,  0.0099,  0.0175), // column 0
-        SIMD3<Float>( 0.0807,  0.8915, -0.0014), // column 1
-        SIMD3<Float>( 0.0237,  0.0986,  0.9838)  // column 2
+    /// Sony S-Gamut3.Cine primaries, D65 white, derived from Sony's published
+    /// xy coordinates and the normalized BT.2020 primary matrix. Column-major.
+    static let bt2020ToSGamut3Cine = simd_float3x3(
+        SIMD3<Float>(1.038144062, 0.047948922, 0.030132054),
+        SIMD3<Float>(-0.095452692, 0.793861849, 0.040885793),
+        SIMD3<Float>(0.057308630, 0.158189229, 0.928982153)
     )
+
+    // Same calibrated sensor fallback, expressed in the new recording gamut.
+    static let defaultSensorToSGamut3Cine = bt2020ToSGamut3Cine * defaultSensorToBT2020
 
     /// Fallback only until the first DNG ForwardMatrix arrives. Production
     /// frames use the live DNG-derived Apple Wide Gamut transform instead.
@@ -137,20 +140,35 @@ final class MetalPipeline: @unchecked Sendable {
     private let scopeCommandQueue: MTLCommandQueue
     private let binPipeline: MTLComputePipelineState
     private let debayerFusedPipeline: MTLComputePipelineState
+    private let debayerRegionPipeline: MTLComputePipelineState?
     private let convertFormatPipeline: MTLComputePipelineState
     private let convertYpCbCr10Pipeline: MTLComputePipelineState
     private let convertYpCbCr422Pipeline: MTLComputePipelineState
     private let cropAndResamplePipeline: MTLComputePipelineState
     private let logEncodePipeline: MTLComputePipelineState
     private let defectPixelPipeline: MTLComputePipelineState
+    private let defectRegionPipeline: MTLComputePipelineState?
     private let binThreads: MTLSize
     private let debayerFusedThreads: MTLSize
+    private let debayerRegionThreads: MTLSize?
     private let convertFormatThreads: MTLSize
     private let convertYpCbCr10Threads: MTLSize
     private let convertYpCbCr422Threads: MTLSize
     private let cropAndResampleThreads: MTLSize
     private let logEncodeThreads: MTLSize
     private let defectPixelThreads: MTLSize
+    private let defectRegionThreads: MTLSize?
+    #if DEBUG
+    // Set only by a serialized synthetic benchmark, never by the camera.
+    var benchmarkThreadgroup: MTLSize?
+    var benchmarkDisableCropRegion = false
+    var benchmarkDisableDefectRegion = false
+    var benchmarkHasCropRegion: Bool { debayerRegionPipeline != nil }
+    var benchmarkHasDefectRegion: Bool { defectRegionPipeline != nil }
+    private(set) var benchmarkUsedDefectRegion = false
+    private let benchmarkGPUTime = OSAllocatedUnfairLock(initialState: Double(0))
+    var benchmarkGPUTimeMs: Double { benchmarkGPUTime.withLock { $0 } }
+    #endif
     private var textureCache: CVMetalTextureCache?
 
     // ── Texture pool (avoids per-frame allocation, triple-buffered for concurrent in-flight frames) ──
@@ -242,7 +260,7 @@ final class MetalPipeline: @unchecked Sendable {
         }
     }
 
-    var curveType: LogCurveType = .sLog3Approx
+    var curveType: LogCurveType = .sLog3Cine
     /// Unused. Retained only so `FusedParams` keeps a stable memory layout. The log OETFs
     /// are now anchored directly to scene-linear reflectance with no shoulder or pre-gain.
     var headroomScale: Float = 1.0
@@ -282,8 +300,16 @@ final class MetalPipeline: @unchecked Sendable {
 
     init?(customLibraryURL: URL? = nil) {
         guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue(),
-              let library = customLibraryURL.flatMap({ try? device.makeLibrary(URL: $0) }) ?? device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { return nil }
+        // An explicitly requested regression library must never silently
+        // resolve to the production library after a load failure.
+        let requestedLibrary: MTLLibrary?
+        if let customLibraryURL {
+            requestedLibrary = try? device.makeLibrary(URL: customLibraryURL)
+        } else {
+            requestedLibrary = device.makeDefaultLibrary()
+        }
+        guard let library = requestedLibrary,
               let binFunc = library.makeFunction(name: "binBayerCFA"),
               let debayerFusedFunc = library.makeFunction(name: "debayerFusedLog"),
               let convertFormatFunc = library.makeFunction(name: "convertRgba16FloatToBgra8"),
@@ -311,11 +337,17 @@ final class MetalPipeline: @unchecked Sendable {
             self.binPipeline = bin
             self.logEncodePipeline = logEncode
             self.debayerFusedPipeline = debayer
+            let region = library.makeFunction(name: "debayerFusedRegion").flatMap { try? device.makeComputePipelineState(function: $0) }
+            self.debayerRegionPipeline = region
+            self.debayerRegionThreads = region.map { Self.computeThreadsPerGroup(for: $0) }
             self.convertFormatPipeline = convertFormat
             self.convertYpCbCr10Pipeline = convertYp
             self.convertYpCbCr422Pipeline = convertYp422
             self.cropAndResamplePipeline = crop
             self.defectPixelPipeline = defect
+            let defectRegion = library.makeFunction(name: "correctDefectPixelsRegion").flatMap { try? device.makeComputePipelineState(function: $0) }
+            self.defectRegionPipeline = defectRegion
+            self.defectRegionThreads = defectRegion.map { Self.computeThreadsPerGroup(for: $0) }
 
             self.binThreads = Self.computeThreadsPerGroup(for: bin)
             self.logEncodeThreads = Self.computeThreadsPerGroup(for: logEncode)
@@ -536,16 +568,17 @@ final class MetalPipeline: @unchecked Sendable {
         let rawH = lastRawHeight
         let halfW = (rawW / 2) & ~1
         let halfH = (rawH / 2) & ~1
-        let thermal = thermalState == .serious || thermalState == .critical
-        let bin = (thermal || preferBinnedRAW) &&
-            Self.canBinRAW(rawWidth: rawW, rawHeight: rawH, outputWidth: width,
-                           outputHeight: height, zoom: zoomFactor)
+        let policy = Self.rawProcessingPolicy(recording: true, thermal: thermalState,
+                                              preferBinnedRAW: preferBinnedRAW, rawWidth: rawW, rawHeight: rawH,
+                                              outputWidth: width, outputHeight: height, zoom: zoomFactor,
+                                              denoise: denoiseStrength)
+        let bin = policy.bin
         for s in 0..<poolSlotCount {
             if rawW > 0 && rawH > 0 {
                 if bin { _ = getOrCreateBinTexture(width: halfW, height: halfH, slot: s) }
                 let workW = bin ? halfW : rawW
                 let workH = bin ? halfH : rawH
-                if !thermal && workW <= 4096 && denoiseStrength > 0.001 {
+                if policy.defectCorrection {
                     _ = getOrCreateCorrectedBayerTexture(width: workW, height: workH, slot: s)
                 }
                 _ = getOrCreateFusedTexture(width: workW, height: workH, slot: s)
@@ -581,10 +614,13 @@ final class MetalPipeline: @unchecked Sendable {
             }
             // Never mis-tag Apple Log 2 as ordinary Apple Log on an older OS.
             // The clip remains a custom stream interpreted manually when grading.
-        case .sLog3Approx:
-            CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
-            CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+        case .sLog3Cine:
+            // No standardized H.273 primaries or transfer ID for this profile.
+            // BT.2020 NCL describes only the reversible Y'CbCr transport matrix,
+            // not the RGB primaries. Never misidentify this as Rec.2020 RGB.
+            CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey)
             CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey)
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
         }
     }
 
@@ -798,10 +834,25 @@ final class MetalPipeline: @unchecked Sendable {
                  preserveClipping: Bool = false,
                  completion: @escaping (LogFrameTexture?, CVPixelBuffer?) -> Void) {
         let t0 = CACurrentMediaTime()
+        #if DEBUG
+        benchmarkUsedDefectRegion = false
+        #endif
         let fullW = CVPixelBufferGetWidth(pixelBuffer)
         let fullH = CVPixelBufferGetHeight(pixelBuffer)
         let frameCurve = curveType
-        guard fullW > 0, fullH > 0, encodeWidth > 0, encodeHeight > 0 else { completion(nil, nil); return }
+        guard fullW >= 3, fullH >= 3, encodeWidth > 0, encodeHeight > 0,
+              (0..<poolSlotCount).contains(slot),
+              !CVPixelBufferIsPlanar(pixelBuffer) else { completion(nil, nil); return }
+        switch CVPixelBufferGetPixelFormatType(pixelBuffer) {
+        case kCVPixelFormatType_14Bayer_RGGB, kCVPixelFormatType_14Bayer_GRBG,
+             kCVPixelFormatType_14Bayer_GBRG, kCVPixelFormatType_14Bayer_BGGR:
+            break
+        default:
+            completion(nil, nil); return
+        }
+        guard let gainMap = cachedGainMapTexture ?? neutralGainMapTexture else {
+            completion(nil, nil); return
+        }
         lastRawWidth = fullW
         lastRawHeight = fullH
 
@@ -820,10 +871,11 @@ final class MetalPipeline: @unchecked Sendable {
         let bayerH: Int
         let halfW = (fullW / 2) & ~1
         let halfH = (fullH / 2) & ~1
-        let isThermalCritical = (thermalState == .critical || thermalState == .serious)
-        let shouldBinRaw = (isThermalCritical || preferBinnedRAW) &&
-            Self.canBinRAW(rawWidth: fullW, rawHeight: fullH, outputWidth: encodeWidth,
-                           outputHeight: encodeHeight, zoom: zoomFactor)
+        let policy = Self.rawProcessingPolicy(recording: encodeAsBGRA || processingQuality == .recordQuality,
+                                              thermal: thermalState, preferBinnedRAW: preferBinnedRAW,
+                                              rawWidth: fullW, rawHeight: fullH, outputWidth: encodeWidth,
+                                              outputHeight: encodeHeight, zoom: zoomFactor, denoise: denoiseStrength)
+        let shouldBinRaw = policy.bin
         if shouldBinRaw {
             guard let halfTex = getOrCreateBinTexture(width: halfW, height: halfH, slot: slot),
                   let enc = commandBuffer.makeComputeCommandEncoder() else { completion(nil, nil); return }
@@ -841,14 +893,43 @@ final class MetalPipeline: @unchecked Sendable {
             bayerH = fullH
         }
 
+        var crop = cropParameters(sourceWidth: bayerW, sourceHeight: bayerH,
+                                  width: encodeWidth, height: encodeHeight, flip180: flip180)
+        crop.preserveClipping = preserveClipping ? 1 : 0
+        crop.rawBinScale = shouldBinRaw ? 2 : 1
+        crop.blackLevel = blackLevel
+        crop.whiteLevel = whiteLevel
+
+        var region = Self.cropWorkRegion(sourceWidth: bayerW, sourceHeight: bayerH,
+                                         outputWidth: encodeWidth, outputHeight: encodeHeight, crop: crop)
+        #if DEBUG
+        if benchmarkDisableCropRegion { region = nil }
+        #endif
+        let selectedRegion = region.flatMap { rect in
+            debayerRegionPipeline.flatMap { pipeline in debayerRegionThreads.map { (rect, pipeline, $0) } }
+        }
+
         // Defect pixel correction: eliminates hot/stuck sensor photosites using an adaptive
         // 4-element sorting network median filter. Runs when denoiseStrength > 0 and not in critical thermal state.
-        let shouldRunDPC = (processingQuality == .recordQuality || !isThermalCritical) && bayerW <= 4096 && denoiseStrength > 0.001
+        let shouldRunDPC = policy.defectCorrection
         if shouldRunDPC {
             // Defect pixel correction operates on (possibly binned) Bayer data.
             guard let correctedBayerPass = getOrCreateCorrectedBayerTexture(width: bayerW, height: bayerH, slot: slot),
                   let encDPC = commandBuffer.makeComputeCommandEncoder() else { completion(nil, nil); return }
-            encDPC.setComputePipelineState(defectPixelPipeline)
+            var defectRegion = selectedRegion.flatMap { (rect, _, tile) in
+                defectRegionThreads.flatMap { defectTile in
+                    Self.defectWorkRegion(sourceWidth: bayerW, sourceHeight: bayerH,
+                                          demosaicRegion: rect, demosaicTile: effectiveThreadsPerGroup(tile),
+                                          defectTile: effectiveThreadsPerGroup(defectTile))
+                }
+            }
+            #if DEBUG
+            if benchmarkDisableDefectRegion { defectRegion = nil }
+            #endif
+            let selectedDefectRegion = defectRegion.flatMap { rect in
+                defectRegionPipeline.flatMap { pipeline in defectRegionThreads.map { (rect, pipeline, $0) } }
+            }
+            encDPC.setComputePipelineState(selectedDefectRegion?.1 ?? defectPixelPipeline)
             encDPC.setTexture(bayerIn, index: 0)
             encDPC.setTexture(correctedBayerPass, index: 1)
             var debayerParams = DebayerParams(
@@ -860,11 +941,29 @@ final class MetalPipeline: @unchecked Sendable {
             var defectNoiseParams = DefectPixelParams(shotCoeff: noiseShotCoeff, readCoeff: noiseReadCoeff, denoiseStrength: denoiseStrength)
             encDPC.setBytes(&debayerParams, length: MemoryLayout<DebayerParams>.stride, index: 0)
             encDPC.setBytes(&defectNoiseParams, length: MemoryLayout<DefectPixelParams>.stride, index: 1)
-            dispatch(encDPC, width: bayerW, height: bayerH, threadsPerGroup: defectPixelThreads)
+            if let (rect, _, tile) = selectedDefectRegion {
+                #if DEBUG
+                benchmarkUsedDefectRegion = true
+                #endif
+                var origin = SIMD2<UInt32>(UInt32(rect.x), UInt32(rect.y))
+                encDPC.setBytes(&origin, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 2)
+                dispatch(encDPC, width: rect.width, height: rect.height, threadsPerGroup: tile)
+            } else {
+                dispatch(encDPC, width: bayerW, height: bayerH, threadsPerGroup: defectPixelThreads)
+            }
             encDPC.endEncoding()
             bayerIn = correctedBayerPass
         }
 
+        guard let logFrame = acquireLogTexture(width: encodeWidth, height: encodeHeight, curve: frameCurve) else {
+            completion(nil, nil); return
+        }
+        var params = FusedParams(
+            bayerPattern: bayerPattern, blackLevel: blackLevel,
+            whiteLevel: max(whiteLevel, blackLevel + 1e-6), curveType: Int32(frameCurve.rawValue),
+            wbGains: wbParams.gains, lscCoefficients: lscCoefficients, greenBalance: greenBalance, headroomScale: 1.0
+        )
+        var cMatrix = wbParams.colorMatrix
         // ── Single-Pass Fused Debayer: Demosaic + LSC + WB + CCM in ONE kernel ──
         // Emits scene-linear RGB so crop/scale works cleanly in linear space;
         // the official log OETF is applied as part of the final crop pass.
@@ -873,38 +972,26 @@ final class MetalPipeline: @unchecked Sendable {
             completion(nil, nil); return
         }
         do {
-            enc.setComputePipelineState(debayerFusedPipeline)
+            enc.setComputePipelineState(selectedRegion?.1 ?? debayerFusedPipeline)
             enc.setTexture(bayerIn, index: 0)
             enc.setTexture(fusedOut, index: 1)
-            enc.setTexture(cachedGainMapTexture ?? neutralGainMapTexture, index: 2)
-            var params = FusedParams(
-                bayerPattern: bayerPattern,
-                blackLevel: blackLevel,
-                whiteLevel: max(whiteLevel, blackLevel + 1e-6),
-                curveType: Int32(frameCurve.rawValue),
-                wbGains: wbParams.gains,
-                lscCoefficients: lscCoefficients,
-                greenBalance: greenBalance,
-                headroomScale: 1.0
-            )
+            enc.setTexture(gainMap, index: 2)
             enc.setBytes(&params, length: MemoryLayout<FusedParams>.stride, index: 0)
             enc.setBytes(&lscParams, length: MemoryLayout<LSCParams>.stride, index: 1)
-            var cMatrix = wbParams.colorMatrix
             enc.setBytes(&cMatrix, length: MemoryLayout<simd_float3x3>.stride, index: 2)
-            dispatch(enc, width: bayerW, height: bayerH, threadsPerGroup: debayerFusedThreads)
+            if let (region, _, regionThreads) = selectedRegion {
+                var origin = SIMD2<UInt32>(UInt32(region.x), UInt32(region.y))
+                enc.setBytes(&origin, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 3)
+                dispatch(enc, width: region.width, height: region.height, threadsPerGroup: regionThreads)
+            } else {
+                dispatch(enc, width: bayerW, height: bayerH, threadsPerGroup: debayerFusedThreads)
+            }
             enc.endEncoding()
         }
 
-        guard let logFrame = acquireLogTexture(width: encodeWidth, height: encodeHeight, curve: frameCurve),
-              let logEncoder = commandBuffer.makeComputeCommandEncoder() else {
+        guard let logEncoder = commandBuffer.makeComputeCommandEncoder() else {
             completion(nil, nil); return
         }
-        var crop = cropParameters(sourceWidth: bayerW, sourceHeight: bayerH,
-                                  width: encodeWidth, height: encodeHeight, flip180: flip180)
-        crop.preserveClipping = preserveClipping ? 1 : 0
-        crop.rawBinScale = shouldBinRaw ? 2 : 1
-        crop.blackLevel = blackLevel
-        crop.whiteLevel = whiteLevel
         logEncoder.setComputePipelineState(logEncodePipeline)
         logEncoder.setTexture(fusedOut, index: 0)
         logEncoder.setTexture(logFrame.texture, index: 1)
@@ -939,6 +1026,10 @@ final class MetalPipeline: @unchecked Sendable {
                 withExtendedLifetime(retainedTexturesBox) {}
             }
             let dtMs = (CACurrentMediaTime() - t0) * 1000.0
+            #if DEBUG
+            let gpuMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000
+            self?.benchmarkGPUTime.withLock { $0 = gpuMs }
+            #endif
             self?.recordFrameTime(dtMs, isRecording: encodeAsBGRA, width: encodeWidth, height: encodeHeight)
             if let error = cb.error {
                 print("[MetalPipeline] ERROR: Command buffer failed: \(error.localizedDescription)")
@@ -953,6 +1044,20 @@ final class MetalPipeline: @unchecked Sendable {
     }
 
     // MARK: - Preview-Only (lightweight capture path)
+
+    /// Thermal pressure may change monitoring work, never the nominal recording recipe.
+    /// Explicit lens-specific binning remains identical to the nominal reference.
+    static func rawProcessingPolicy(recording: Bool, thermal: ProcessInfo.ThermalState,
+                                    preferBinnedRAW: Bool, rawWidth: Int, rawHeight: Int,
+                                    outputWidth: Int, outputHeight: Int, zoom: Float,
+                                    denoise: Float) -> (bin: Bool, defectCorrection: Bool) {
+        let elevated = thermal == .serious || thermal == .critical
+        let bin = (preferBinnedRAW || (!recording && elevated)) &&
+            canBinRAW(rawWidth: rawWidth, rawHeight: rawHeight, outputWidth: outputWidth,
+                      outputHeight: outputHeight, zoom: zoom)
+        let workWidth = bin ? (rawWidth / 2) & ~1 : rawWidth
+        return (bin, (recording || !elevated) && workWidth <= 4096 && denoise > 0.001)
+    }
 
     /// The half-resolution Bayer texture must cover both requested output axes.
     /// This is equivalent to checking the largest centered aspect-ratio crop:
@@ -1004,6 +1109,57 @@ final class MetalPipeline: @unchecked Sendable {
                           startX: (srcW - cropW) * 0.5 + 0.5 * scaleX,
                           startY: (srcH - cropH) * 0.5 + 0.5 * scaleY,
                           flip180: flip180 ? 1 : 0)
+    }
+
+    /// Conservative union of all source texels sampled by cropAndEncodeLog.
+    /// Its four bilinear taps extend by scale/4 plus filter support; the
+    /// clipping scan extends by scale/2. A four-texel guard covers both and
+    /// GPU floating-point/coordinate rounding. Reversing output order does
+    /// not change the union. DPC uses a separately expanded region when safe.
+    static func cropWorkRegion(sourceWidth: Int, sourceHeight: Int, outputWidth: Int, outputHeight: Int,
+                               crop: CropParams) -> (x: Int, y: Int, width: Int, height: Int)? {
+        func axis(source: Int, output: Int, start: Float, scale: Float) -> (Int, Int)? {
+            guard source > 0, source <= 32768, output > 0, output <= 32768,
+                  start.isFinite, scale.isFinite, scale > 0, scale <= Float(source) else { return nil }
+            let first = Double(start)
+            let last = first + Double(output - 1) * Double(scale)
+            let guardBand = Double(scale) * 0.5 + 4
+            let low = max(0, min(Double(source - 1), floor(first - guardBand)))
+            let high = max(low + 1, min(Double(source), ceil(last + guardBand) + 1))
+            // Align the leading edge to the default tile for locality.
+            let lo = Int(low) & ~15
+            let hi = min(source, (Int(high) + 15) & ~15)
+            return (lo, hi - lo)
+        }
+        guard let (x, w) = axis(source: sourceWidth, output: outputWidth, start: crop.startX, scale: crop.scaleX),
+              let (y, h) = axis(source: sourceHeight, output: outputHeight, start: crop.startY, scale: crop.scaleY),
+              w > 0, h > 0, Double(w) * Double(h) < 0.9 * Double(sourceWidth) * Double(sourceHeight) else { return nil }
+        return (x, y, w, h)
+    }
+
+    // The demosaic region kernel bounds-checks against the full texture, not
+    // the region. Include its padded dispatch threads, then a two-texel halo
+    // for every reflected Bayer read. Bin (if present) still fills its entire
+    // texture; clipping still reads the original full RAW where required.
+    static func defectWorkRegion(sourceWidth: Int, sourceHeight: Int,
+                                 demosaicRegion: (x: Int, y: Int, width: Int, height: Int),
+                                 demosaicTile: MTLSize, defectTile: MTLSize) -> (x: Int, y: Int, width: Int, height: Int)? {
+        func axis(source: Int, origin: Int, length: Int, demosaicStep: Int, defectStep: Int) -> (Int, Int)? {
+            guard source > 0, source <= 32768, origin >= 0, origin < source,
+                  length > 0, length <= source - origin,
+                  demosaicStep > 0, demosaicStep <= 32768, defectStep > 0, defectStep <= 32768 else { return nil }
+            let dispatchedEnd = min(source, origin + ((length + demosaicStep - 1) / demosaicStep) * demosaicStep)
+            let lo = max(0, origin - 2) / defectStep * defectStep
+            let haloEnd = min(source, dispatchedEnd + 2)
+            let hi = min(source, ((haloEnd + defectStep - 1) / defectStep) * defectStep)
+            return (lo, hi - lo)
+        }
+        guard let (x, w) = axis(source: sourceWidth, origin: demosaicRegion.x, length: demosaicRegion.width,
+                                demosaicStep: demosaicTile.width, defectStep: defectTile.width),
+              let (y, h) = axis(source: sourceHeight, origin: demosaicRegion.y, length: demosaicRegion.height,
+                                demosaicStep: demosaicTile.height, defectStep: defectTile.height),
+              w > 0, h > 0, Double(w) * Double(h) < 0.9 * Double(sourceWidth) * Double(sourceHeight) else { return nil }
+        return (x, y, w, h)
     }
 
     func makeScopeData(from frame: LogFrameTexture,
@@ -1133,6 +1289,7 @@ final class MetalPipeline: @unchecked Sendable {
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard bytesPerRow >= width * MemoryLayout<UInt16>.stride else { return nil }
         texture.replace(
             region: MTLRegionMake2D(0, 0, width, height),
             mipmapLevel: 0,
@@ -1169,13 +1326,25 @@ final class MetalPipeline: @unchecked Sendable {
         }
     }
 
+    private func effectiveThreadsPerGroup(_ threadsPerGroup: MTLSize) -> MTLSize {
+        var tile = threadsPerGroup
+        #if DEBUG
+        if let candidate = benchmarkThreadgroup, candidate.width > 0, candidate.height > 0,
+           candidate.depth == 1, candidate.width * candidate.height <= tile.width * tile.height {
+            tile = candidate
+        }
+        #endif
+        return tile
+    }
+
     private func dispatch(_ enc: MTLComputeCommandEncoder, width: Int, height: Int, threadsPerGroup: MTLSize) {
-        let tw = threadsPerGroup.width
-        let th = threadsPerGroup.height
+        let tile = effectiveThreadsPerGroup(threadsPerGroup)
+        let tw = tile.width
+        let th = tile.height
         let groups = MTLSize(
             width: (width + tw - 1) / tw,
             height: (height + th - 1) / th,
             depth: 1)
-        enc.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
+        enc.dispatchThreadgroups(groups, threadsPerThreadgroup: tile)
     }
 }

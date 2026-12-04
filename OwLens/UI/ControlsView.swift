@@ -5,6 +5,21 @@ import AVFoundation
 /// Monochromatic redesign: every element earns its pixel.
 struct ControlsView: View {
     @ObservedObject var viewModel: CameraViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var encodingDropdown: EncodingField?
+
+    // Every floating window uses the same motion, without animating HUD layout.
+    private func windowMotion(isPresented: Bool) -> Animation? {
+        guard !reduceMotion else { return nil }
+        return isPresented
+            ? .smooth(duration: 0.26, extraBounce: 0)
+            : .easeIn(duration: 0.18)
+    }
+
+    private var windowTransition: AnyTransition {
+        // Fixed travel distance prevents taller menus from animating differently.
+        reduceMotion ? .identity : .offset(y: 36).combined(with: .opacity)
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -23,19 +38,19 @@ struct ControlsView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .zIndex(2)
 
-                // Bottom Exposure Deck & Transient Panels
-                VStack(spacing: 8) {
-                    Spacer(minLength: 0)
-                    transientStatusArea
-                    bottomExposureDeck(in: geo)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                .zIndex(3)
+                // A fixed overlay, independent of the bottom deck's layout.
+                drawerLayer(in: geo)
+                    .zIndex(3)
+
+                // Keep the deck stationary and above the drawer during its slide.
+                bottomExposureDeck(in: geo)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .zIndex(4)
 
                 // Right Record Grip (Shutter Trigger & Scopes on top)
                 rightRecordGrip(in: geo)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                    .zIndex(4)
+                    .zIndex(5)
 
                 // Interactive Toast Pill
                 if let toast = viewModel.activeToast {
@@ -55,12 +70,29 @@ struct ControlsView: View {
                     .padding(.top, max(48, ScreenGeometry.topPadding(in: geo) + 38))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .transition(.move(edge: .top).combined(with: .opacity))
+                    .allowsHitTesting(false)
                     .zIndex(30)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .overlayPreferenceValue(EncodingFieldAnchorKey.self) { anchors in
+                encodingDropdownLayer(anchors: anchors)
+            }
         }
         .opacity(viewModel.isHUDHidden ? 0 : 1)
+        .allowsHitTesting(!viewModel.isHUDHidden)
+        .onChange(of: viewModel.activePanel) { _, panel in
+            if panel != .bitrate { encodingDropdown = nil }
+        }
+        .onChange(of: viewModel.isHUDHidden) { _, hidden in
+            if hidden { encodingDropdown = nil }
+        }
+        .onChange(of: isTopLocked) { _, locked in
+            if locked { encodingDropdown = nil }
+        }
+        .onChange(of: viewModel.isSwitchingLens || viewModel.isSwitchingMic) { _, switching in
+            if switching { encodingDropdown = nil }
+        }
         .simultaneousGesture(
             MagnificationGesture()
                 .onChanged { scale in
@@ -68,13 +100,11 @@ struct ControlsView: View {
                 }
                 .onEnded { _ in
                     viewModel.handlePinchEnded()
-                }
+                },
+            including: viewModel.activePanel == nil ? .all : .subviews
         )
-        .animation(.easeInOut(duration: 0.22), value: viewModel.isHUDHidden)
-        .animation(.smooth(duration: 0.28), value: viewModel.activePanel)
-        .animation(.smooth(duration: 0.28), value: viewModel.isRecording)
-        .animation(.smooth(duration: 0.28), value: viewModel.controlsLocked)
-        .animation(.smooth(duration: 0.28), value: viewModel.showScopes)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: viewModel.isHUDHidden)
+        // Drawer animation is scoped to drawerLayer, not the entire live HUD.
     }
 
     // MARK: - Screen Safe Area & Notch Geometry Helper
@@ -297,6 +327,9 @@ struct ControlsView: View {
         .glassPanel(cornerRadius: OwLensTheme.radiusCard)
         .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Battery")
+        .accessibilityValue("\(percent.map { "\($0) percent" } ?? "unknown charge")\(isCharging ? ", charging" : "")")
     }
 
     private var centerStatusGroup: some View {
@@ -408,10 +441,7 @@ struct ControlsView: View {
 
     private var rightStatusGroup: some View {
         HStack(spacing: 6) {
-            timeIndicator
-
             batteryIndicator
-
             // Save Destination (Photos vs Files - tap cycles, long-press opens drawer)
             HStack {
                 Image(systemName: saveDestinationIcon(viewModel.selectedSaveDestination))
@@ -464,7 +494,7 @@ struct ControlsView: View {
             }
 
             monitoringToolButton(
-                systemName: "sun.max.fill",
+                zebra: true,
                 isActive: viewModel.showClipping
             ) {
                 viewModel.toggleClipping()
@@ -493,6 +523,7 @@ struct ControlsView: View {
     private func monitoringToolButton(
         systemName: String? = nil,
         text: String? = nil,
+        zebra: Bool = false,
         isActive: Bool,
         action: @escaping () -> Void
     ) -> some View {
@@ -501,7 +532,11 @@ struct ControlsView: View {
             action()
         } label: {
             Group {
-                if let text {
+                if zebra {
+                    ZebraStripeIcon(isActive: isActive)
+                        .frame(width: 17, height: 14)
+                        .accessibilityLabel("Zebra clipping")
+                } else if let text {
                     Text(text)
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                 } else if let systemName {
@@ -516,6 +551,7 @@ struct ControlsView: View {
         }
         .buttonStyle(.plain)
         .frame(width: 44, height: 42)
+        .accessibilityValue(isActive ? "On" : "Off")
     }
 
     // MARK: - Bottom Exposure Deck
@@ -585,8 +621,11 @@ struct ControlsView: View {
             audioMonitor: viewModel.audioMonitor,
             isSelected: viewModel.activePanel == .mic,
             isDisabled: viewModel.isRecording || viewModel.isSaving || viewModel.controlsLocked,
-            isMuted: viewModel.selectedAudioSource.portUID == nil,
-            micShortName: micShortName
+            isMuted: viewModel.audioInputPreference.muted,
+            isUnavailable: viewModel.isMicUnavailable,
+            micShortName: micShortName,
+            showStereo: true,
+            showClip: true
         ) {
             Haptics.selection()
             viewModel.togglePanel(.mic)
@@ -638,34 +677,40 @@ struct ControlsView: View {
 
     // MARK: - Transient Status & Floating Panels
 
-    private var transientStatusArea: some View {
-        VStack(spacing: 6) {
-            if let err = viewModel.errorMessage {
-                Button {
-                    withAnimation {
+    private func drawerLayer(in geo: GeometryProxy) -> some View {
+        let clearance = ScreenGeometry.bottomPadding(in: geo) + 44 + 8
+
+        return ZStack(alignment: .bottom) {
+            // The host remains the same size when the drawer is inserted or removed.
+            Color.clear.allowsHitTesting(false)
+            VStack(spacing: 6) {
+                if let err = viewModel.errorMessage {
+                    Button {
                         viewModel.errorMessage = nil
+                    } label: {
+                        messageBadge(icon: "xmark.octagon.fill", text: err, color: OwLensTheme.recordingRed)
                     }
-                } label: {
-                    messageBadge(icon: "xmark.octagon.fill", text: err, color: OwLensTheme.recordingRed)
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-            }
 
-            if viewModel.thermalState != .nominal {
-                messageBadge(icon: "thermometer.medium", text: thermalMessage, color: thermalColor)
-            }
+                if viewModel.thermalState != .nominal {
+                    messageBadge(icon: "thermometer.medium", text: thermalMessage, color: thermalColor)
+                }
 
-            if let panel = viewModel.activePanel, !viewModel.isRecording {
-                floatingAdjustmentPanel(panel)
-                    .transition(.asymmetric(
-                        insertion: .scale(scale: 0.97).combined(with: .opacity),
-                        removal: .opacity
-                    ))
-                    .frame(maxWidth: 560)
+                ZStack(alignment: .bottom) {
+                    if let panel = viewModel.activePanel, !viewModel.isRecording, !viewModel.isSaving {
+                        floatingAdjustmentPanel(panel)
+                            .id(panel)
+                            .transition(windowTransition)
+                            .zIndex(1)
+                    }
+                }
+                .animation(windowMotion(isPresented: viewModel.activePanel != nil), value: viewModel.activePanel)
             }
+            .padding(.horizontal, 80)
+            .padding(.bottom, clearance)
         }
-        .owGlassGroup()
-        .padding(.horizontal, 80)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func messageBadge(icon: String, text: String, color: Color) -> some View {
@@ -719,7 +764,10 @@ struct ControlsView: View {
                 denoiseDrawerContent
             }
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
+        .frame(maxWidth: panel == .focus ? 320 : (panel == .mic || panel == .bitrate ? 360 : 560))
         .glassPanel(cornerRadius: OwLensTheme.radiusLg, border: OwLensTheme.glassBorderActive, background: Color.black.opacity(0.32))
         .shadow(color: Color.black.opacity(0.35), radius: 14, x: 0, y: 5)
     }
@@ -736,7 +784,7 @@ struct ControlsView: View {
                     Button {
                         Haptics.selection()
                         viewModel.selectedCurve = curve
-                        viewModel.showToast("\(curve.displayName) · 10-Bit BT.2020")
+                        viewModel.showToast("\(curve.displayName) · 10-Bit")
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
@@ -754,7 +802,7 @@ struct ControlsView: View {
                                                 .fill(isSelected ? Color.black.opacity(0.12) : Color.white.opacity(0.18))
                                         )
                                 }
-                                Text(curve == .appleLog2 ? "Apple Wide Gamut · Apple Log 2 OETF · calibration required" : "S-Log3 transfer · BT.2020 container · manual CST required")
+                                Text(curve.profileDetail)
                                     .font(.appFont(.regular, size: 9))
                                     .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.60) : OwLensTheme.textSecondary)
                             }
@@ -932,58 +980,59 @@ struct ControlsView: View {
     }
 
     private var focusDrawerContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            drawerHeader(title: "FOCUS")
-
-            HStack(spacing: 6) {
-                Button {
-                    Haptics.selection()
-                    viewModel.isAutoFocus = true
-                    viewModel.isFocusLocked = false
-                } label: {
-                    Text("TAP AF")
-                        .font(.appFont(viewModel.isAutoFocus ? .semiBold : .regular, size: 10))
-                        .foregroundColor(viewModel.isAutoFocus ? OwLensTheme.selectedInk : OwLensTheme.textSecondary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .glassSelection(selected: viewModel.isAutoFocus, radius: 6)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    Haptics.selection()
-                    viewModel.isAutoFocus = false
-                } label: {
-                    Text("MF")
-                        .font(.appFont(!viewModel.isAutoFocus ? .semiBold : .regular, size: 10))
-                        .foregroundColor(!viewModel.isAutoFocus ? OwLensTheme.selectedInk : OwLensTheme.textSecondary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .glassSelection(selected: !viewModel.isAutoFocus, radius: 6)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-            }
-
-            if viewModel.isAutoFocus {
-                Text(viewModel.isFocusLocked ? "Focus is locked. Tap preview to refocus." : "Tap preview to lock focus on subject.")
-                    .font(.appFont(.regular, size: 10.5))
-                    .foregroundColor(OwLensTheme.textSecondary)
-                    .padding(.top, 2)
-            } else {
-                HStack(spacing: 10) {
-                    Text("LENS")
+        VStack(alignment: .leading, spacing: 4) {
+            ZStack {
+                HStack(spacing: 8) {
+                    Text("FOCUS")
                         .font(.appMono(.semiBold, size: 10))
                         .foregroundColor(OwLensTheme.textSecondary)
-                        .frame(width: 36, alignment: .leading)
-
-                    focusStepper
+                        .tracking(1.2)
+                        .allowsHitTesting(false)
+                    Spacer(minLength: 0)
+                    drawerCloseButton
                 }
-                .transition(.opacity)
+                focusModeSelector
             }
+            .frame(height: 44)
+
+            // AF and MF share the same footprint; switching mode never expands the glass.
+            ZStack {
+                if viewModel.isAutoFocus {
+                    HStack(spacing: 10) {
+                        Image(systemName: viewModel.isFocusLocked ? "lock.fill" : "viewfinder")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundColor(viewModel.isFocusLocked ? OwLensTheme.audioNominal : OwLensTheme.textPrimary)
+                            .accessibilityHidden(true)
+                        Text(viewModel.isFocusLocked ? "Focus locked · tap to refocus" : "Tap subject to focus")
+                            .font(.appFont(.medium, size: 12))
+                            .foregroundColor(OwLensTheme.textPrimary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 8)
+                    .transition(.opacity)
+                } else {
+                    focusStepper
+                        .transition(.opacity)
+                }
+            }
+            .frame(height: 44)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: viewModel.isAutoFocus)
+        }
+    }
+
+    private var focusModeSelector: some View {
+        let auto = viewModel.isAutoFocus
+        let disabled = isTopLocked || viewModel.isSwitchingLens
+        return cyclingGlassPill(
+            title: auto ? "AF" : "MF",
+            width: 52,
+            disabled: disabled,
+            accessibilityTitle: "Focus mode",
+            accessibilityValue: auto ? "Autofocus" : "Manual focus"
+        ) {
+            viewModel.chooseFocusMode(auto: !auto)
         }
     }
 
@@ -1028,135 +1077,245 @@ struct ControlsView: View {
         }
     }
 
+    private var availableBitrates: [BitratePreset] {
+        BitratePreset.allCases.filter { $0.rawValue <= viewModel.selectedFormat.maxBitratePreset.rawValue }
+    }
+
     private var bitrateDrawerContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let isHEVC = viewModel.selectedCodec == .hevc
+        return VStack(alignment: .leading, spacing: 8) {
             drawerHeader(title: "CODEC & BITRATE")
 
-            // Codec Selection Section
-            VStack(alignment: .leading, spacing: 5) {
-                Text("CODEC")
-                    .font(.appMono(.medium, size: 8))
-                    .foregroundColor(OwLensTheme.textMuted)
-
-                HStack(spacing: 6) {
-                    ForEach(VideoCodecOption.availableCases) { codec in
-                        let isSelected = viewModel.selectedCodec == codec
-                        Button {
-                            Haptics.selection()
-                            if (codec == .proRes422 || codec == .proRes422HQ) && viewModel.selectedFormat == .openGate {
-                                viewModel.selectedFormat = .hd169
-                            }
-                            viewModel.selectedCodec = codec
-                        } label: {
-                            VStack(spacing: 2) {
-                                Text(codec.displayName)
-                                    .font(.appFont(isSelected ? .semiBold : .regular, size: 11))
-                                    .foregroundColor(isSelected ? OwLensTheme.selectedInk : OwLensTheme.textPrimary)
-                                Text(codec == .hevc ? "10-bit H.265" : "Intra-frame")
-                                    .font(.appMono(.regular, size: 8))
-                                    .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.5) : OwLensTheme.textMuted)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .glassSelection(selected: isSelected, radius: OwLensTheme.radiusCard)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                if !VideoCodecOption.isProResSupported {
-                    Text("ProRes is unavailable on this hardware. HEVC 10-bit is selected.")
-                        .font(.appFont(.regular, size: 9.5))
-                        .foregroundColor(OwLensTheme.textMuted)
-                        .padding(.top, 2)
-                } else if viewModel.selectedCodec != .hevc {
-                    Text("ProRes records in 1080p 16:9. Open Gate 4:3 uses HEVC 10-bit.")
-                        .font(.appFont(.regular, size: 9.5))
-                        .foregroundColor(OwLensTheme.textMuted)
-                        .padding(.top, 2)
-                }
+            HStack(spacing: 8) {
+                EncodingMenuControl(
+                    title: "CODEC", value: viewModel.selectedCodec.displayName,
+                    field: .codec, expanded: encodingDropdown == .codec, enabled: true
+                ) { toggleEncodingDropdown(.codec) }
+                EncodingMenuControl(
+                    title: "BITRATE",
+                    value: isHEVC ? viewModel.selectedBitrate.displayName : "Fixed quality",
+                    field: .bitrate, expanded: encodingDropdown == .bitrate, enabled: isHEVC
+                ) { toggleEncodingDropdown(.bitrate) }
             }
-
-            // Bitrate Section (Active for HEVC; informational for ProRes)
-            if viewModel.selectedCodec == .hevc {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("HEVC BITRATE")
-                        .font(.appMono(.medium, size: 8))
-                        .foregroundColor(OwLensTheme.textMuted)
-
-                    HStack(spacing: 6) {
-                        ForEach(BitratePreset.allCases.filter { $0.rawValue <= viewModel.selectedFormat.maxBitratePreset.rawValue }) { bit in
-                            let isSelected = viewModel.selectedBitrate == bit
-                            Button {
-                                Haptics.selection()
-                                viewModel.selectedBitrate = bit
-                            } label: {
-                                VStack(spacing: 2) {
-                                    Text(bit.displayName)
-                                        .font(.appMono(isSelected ? .semiBold : .regular, size: 11))
-                                        .foregroundColor(isSelected ? OwLensTheme.selectedInk : OwLensTheme.textPrimary)
-                                    Text(bit == viewModel.selectedFormat.suggestedBitratePreset ? "Rec" : "Target")
-                                        .font(.appMono(.regular, size: 8))
-                                        .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.5) : OwLensTheme.textMuted)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .glassSelection(selected: isSelected, radius: OwLensTheme.radiusCard)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            } else {
-                Text(viewModel.selectedCodec == .proRes422HQ ? "ProRes 422 HQ records at ~235 Mbps intra-frame mastering quality." : "ProRes 422 records at ~156 Mbps intra-frame mastering quality.")
-                    .font(.appFont(.regular, size: 10.5))
-                    .foregroundColor(OwLensTheme.textSecondary)
-                    .padding(.top, 2)
-            }
+            .disabled(isTopLocked || viewModel.isSwitchingLens || viewModel.isSwitchingMic)
         }
     }
 
-    private var micDrawerContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            drawerHeader(title: "AUDIO INPUT")
+    private func toggleEncodingDropdown(_ field: EncodingField) {
+        guard !isTopLocked, !viewModel.isSwitchingLens, !viewModel.isSwitchingMic else { return }
+        Haptics.selection()
+        encodingDropdown = encodingDropdown == field ? nil : field
+    }
 
-            if viewModel.isSwitchingMic {
-                HStack(spacing: 8) {
-                    ProgressView().tint(.white).scaleEffect(0.8)
-                    Text("Configuring audio…")
-                        .font(.appFont(.regular, size: 11))
-                        .foregroundColor(OwLensTheme.textSecondary)
+    /// A screen-level popup, anchored to the field's real bounds. It is not
+    /// contained by the drawer's glass effect, layout or gesture region.
+    private func encodingDropdownLayer(anchors: [EncodingField: Anchor<CGRect>]) -> some View {
+        GeometryReader { geo in
+            ZStack {
+                // Keep the presentation host alive and full-sized on dismissal.
+                Color.clear.allowsHitTesting(false)
+                if let field = encodingDropdown,
+                   viewModel.activePanel == .bitrate,
+                   !isTopLocked, !viewModel.isSwitchingLens, !viewModel.isSwitchingMic,
+                   let anchor = anchors[field] {
+                    let rect = geo[anchor]
+                    let count = field == .codec ? VideoCodecOption.availableCases.count : availableBitrates.count
+                    let height = CGFloat(count) * 44 + 8
+                    let width = max(156, rect.width)
+                    let minY = ScreenGeometry.topPadding(in: geo) + height / 2
+                    let maxY = max(minY, geo.size.height - ScreenGeometry.bottomPadding(in: geo) - height / 2)
+                    let y = min(maxY, max(minY, rect.minY - height / 2 - 6))
+                    let minX = ScreenGeometry.leadingPadding(in: geo) + width / 2
+                    let maxX = max(minX, geo.size.width - ScreenGeometry.trailingPadding(in: geo) - width / 2)
+                    let x = min(maxX, max(minX, rect.midX))
+
+                    // The backdrop is above every HUD control; a missed tap
+                    // dismisses only this popup, never changes a camera setting.
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { encodingDropdown = nil }
+                        .accessibilityHidden(true)
+
+                    encodingDropdownContent(field)
+                        .frame(width: width, height: height)
+                        .offset(x: x - geo.size.width / 2,
+                                y: y - geo.size.height / 2)
+                        .id(field)
+                        .transition(windowTransition)
+                        .zIndex(1)
                 }
-                .padding(.vertical, 8)
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        ForEach(viewModel.audioSources) { src in
-                            let isSelected = viewModel.selectedAudioSource.id == src.id
-                            Button {
-                                Haptics.selection()
-                                viewModel.selectedAudioSource = src
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "mic.fill")
-                                        .font(.system(size: 10))
-                                    Text(src.name)
-                                        .font(.appFont(isSelected ? .semiBold : .regular, size: 11))
-                                }
-                                .foregroundColor(isSelected ? OwLensTheme.selectedInk : OwLensTheme.textPrimary)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .glassSelection(selected: isSelected, radius: OwLensTheme.radiusCard)
-                                .contentShape(Rectangle())
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .animation(windowMotion(isPresented: encodingDropdown != nil), value: encodingDropdown)
+            .allowsHitTesting(encodingDropdown != nil && viewModel.activePanel == .bitrate && !isTopLocked && !viewModel.isSwitchingLens && !viewModel.isSwitchingMic)
+        }
+    }
+
+    @ViewBuilder
+    private func encodingDropdownContent(_ field: EncodingField) -> some View {
+        switch field {
+        case .codec:
+            encodingOptionList(VideoCodecOption.availableCases, selection: viewModel.selectedCodec,
+                               title: { $0.displayName }, select: selectVideoCodec)
+        case .bitrate:
+            encodingOptionList(availableBitrates, selection: viewModel.selectedBitrate,
+                               title: { $0.displayName }, select: selectBitrate)
+        }
+    }
+
+    private func encodingOptionList<T: Hashable>(
+        _ options: [T], selection: T, title: @escaping (T) -> String, select: @escaping (T) -> Void
+    ) -> some View {
+        VStack(spacing: 0) {
+            ForEach(options, id: \.self) { option in
+                Button {
+                    // Dismiss unconditionally, including when reselecting
+                    // the current option. A no-op must never leave a popup open.
+                    encodingDropdown = nil
+                    Haptics.selection()
+                    if option != selection { select(option) }
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(title(option))
+                            .font(.appFont(.medium, size: 13))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Spacer(minLength: 4)
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .opacity(option == selection ? 1 : 0)
+                            .accessibilityHidden(true)
+                    }
+                    .foregroundColor(OwLensTheme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(EncodingOptionButtonStyle())
+                .accessibilityAddTraits(option == selection ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .glassPanel(cornerRadius: OwLensTheme.radiusXl, border: OwLensTheme.glassBorderActive,
+                    background: OwLensTheme.glassBaseHeavy)
+        .contentShape(RoundedRectangle(cornerRadius: OwLensTheme.radiusXl))
+        .shadow(color: .black.opacity(0.35), radius: 12, y: 5)
+        .accessibilityAction(.escape) { encodingDropdown = nil }
+    }
+
+    private func selectVideoCodec(_ codec: VideoCodecOption) {
+        guard !isTopLocked, !viewModel.isSwitchingLens, !viewModel.isSwitchingMic,
+              VideoCodecOption.availableCases.contains(codec) else { return }
+        if codec != .hevc && viewModel.selectedFormat == .openGate { viewModel.selectedFormat = .hd169 }
+        viewModel.selectedCodec = codec
+    }
+
+    private func selectBitrate(_ bitrate: BitratePreset) {
+        guard !isTopLocked, !viewModel.isSwitchingLens, !viewModel.isSwitchingMic,
+              viewModel.selectedCodec == .hevc,
+              bitrate.rawValue <= viewModel.selectedFormat.maxBitratePreset.rawValue else { return }
+        viewModel.selectedBitrate = bitrate
+    }
+
+    private var micDrawerContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("AUDIO INPUT")
+                    .font(.appMono(.semiBold, size: 9))
+                    .foregroundColor(OwLensTheme.textSecondary)
+                    .tracking(1.5)
+                Spacer(minLength: 4)
+                audioFormatPill
+                if viewModel.isSwitchingMic {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(0.7)
+                        .accessibilityLabel("Configuring audio")
+                }
+                drawerCloseButton
+            }
+            .frame(height: 44)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(viewModel.audioSources) { src in
+                        let isSelected = src.portUID == nil ? viewModel.audioInputPreference.muted :
+                            viewModel.selectedAudioSource.id == src.id
+                        Button {
+                            Haptics.selection()
+                            viewModel.chooseAudioSource(src)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: src.portUID == nil ? "mic.slash" : "mic.fill")
+                                    .font(.system(size: 11))
+                                    .accessibilityHidden(true)
+                                Text(src.name)
+                                    .font(.appFont(isSelected ? .semiBold : .regular, size: 12))
                             }
-                            .buttonStyle(.plain)
+                            .foregroundColor(isSelected ? OwLensTheme.selectedInk : OwLensTheme.textPrimary)
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .glassSelection(selected: isSelected, radius: 9)
+                            .frame(height: 44)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
             }
+            .disabled(viewModel.isSwitchingMic || viewModel.isSwitchingLens || isTopLocked)
+            .opacity(viewModel.isSwitchingMic ? 0.55 : 1)
+
+            if viewModel.isMicUnavailable && !viewModel.isSwitchingMic {
+                Text("Mic unavailable · select an input to retry")
+                    .font(.appFont(.regular, size: 10))
+                    .foregroundColor(OwLensTheme.amberWarning)
+            }
+
+
         }
+    }
+
+    /// Match the log-profile pill: one tap cycles the current recording format.
+    private var audioFormatPill: some View {
+        let lossless = viewModel.preferences.audioCodec == AudioCodecOption.pcm.rawValue
+        let disabled = viewModel.isSwitchingMic || viewModel.isSwitchingLens || isTopLocked
+        return cyclingGlassPill(
+            title: lossless ? "LOSSLESS" : "LOSSY",
+            width: 70,
+            disabled: disabled,
+            accessibilityTitle: "Audio recording format",
+            accessibilityValue: lossless ? "Lossless PCM" : "Lossy AAC"
+        ) {
+            viewModel.selectAudioCodec(lossless ? .aac : .pcm)
+        }
+    }
+
+    /// Shared native glass appearance and touch behavior for compact cycling controls.
+    private func cyclingGlassPill(
+        title: String, width: CGFloat, disabled: Bool,
+        accessibilityTitle: String, accessibilityValue: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            Haptics.selection()
+            action()
+        } label: {
+            Text(title)
+                .font(.appFont(.bold, size: 11))
+                .foregroundColor(disabled ? OwLensTheme.textDisabled : OwLensTheme.textPrimary)
+                .lineLimit(1)
+                .frame(width: width, height: 30)
+                .glassPanel(cornerRadius: OwLensTheme.radiusCard, interactive: !disabled)
+                .frame(height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityLabel(accessibilityTitle)
+        .accessibilityValue(accessibilityValue)
+        .accessibilityHint("Tap to switch")
     }
 
     private var saveDrawerContent: some View {
@@ -1232,20 +1391,24 @@ struct ControlsView: View {
 
             Spacer()
 
-            Button {
-                Haptics.selection()
-                viewModel.activePanel = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(OwLensTheme.textSecondary)
-                    .frame(width: 44, height: 44)
-                    .glassCircle()
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            drawerCloseButton
         }
-        .frame(height: 32)
+        .frame(height: 44)
+    }
+
+    private var drawerCloseButton: some View {
+        Button {
+            Haptics.selection()
+            viewModel.activePanel = nil
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(OwLensTheme.textSecondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Close panel")
     }
 
     private func drawerHeaderRow(title: String, isAutoOn: Binding<Bool>, autoLabel: String) -> some View {
@@ -1276,20 +1439,9 @@ struct ControlsView: View {
             }
             .buttonStyle(.plain)
 
-            Button {
-                Haptics.selection()
-                viewModel.activePanel = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(OwLensTheme.textSecondary)
-                    .frame(width: 44, height: 44)
-                    .glassCircle()
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            drawerCloseButton
         }
-        .frame(height: 32)
+        .frame(height: 44)
     }
 
     private func stopStepper(
@@ -1439,48 +1591,42 @@ struct ControlsView: View {
     }
 
     private var focusStepper: some View {
-        HStack(spacing: 8) {
-            Button {
-                Haptics.impact(.light)
-                viewModel.nudgeFocus(-1)
-            } label: {
-                Image(systemName: "minus")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(OwLensTheme.textPrimary)
-                    .frame(width: 32, height: 32)
-                    .glassCircle()
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .frame(width: 44, height: 44)
-            .disabled(viewModel.focusLensPosition <= 0.0)
+        HStack(spacing: 4) {
+            focusNudgeButton(symbol: "minus", label: "Decrease lens position",
+                             disabled: viewModel.focusLensPosition <= 0, delta: -1)
 
-            Slider(value: Binding(get: { viewModel.focusLensPosition }, set: {
-                viewModel.isAutoFocus = false
-                viewModel.focusLensPosition = $0
-            }), in: 0.0...1.0)
-            .tint(OwLensTheme.textPrimary)
+            Slider(value: $viewModel.focusLensPosition, in: 0...1)
+                .tint(OwLensTheme.textPrimary)
+                .accessibilityLabel("Manual lens position")
 
-            Button {
-                Haptics.impact(.light)
-                viewModel.nudgeFocus(1)
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(OwLensTheme.textPrimary)
-                    .frame(width: 32, height: 32)
-                    .glassCircle()
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .frame(width: 44, height: 44)
-            .disabled(viewModel.focusLensPosition >= 1.0)
+            focusNudgeButton(symbol: "plus", label: "Increase lens position",
+                             disabled: viewModel.focusLensPosition >= 1, delta: 1)
 
             Text(String(format: "%.2f", viewModel.focusLensPosition))
                 .font(.appMono(.semiBold, size: 12))
                 .foregroundColor(OwLensTheme.textPrimary)
-                .frame(width: 58, alignment: .trailing)
+                .monospacedDigit()
+                .frame(width: 38, alignment: .trailing)
+                .accessibilityLabel("Lens position")
         }
+    }
+
+    private func focusNudgeButton(symbol: String, label: String, disabled: Bool, delta: Float) -> some View {
+        Button {
+            Haptics.impact(.light)
+            viewModel.nudgeFocus(delta)
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(disabled ? OwLensTheme.textDisabled : OwLensTheme.textPrimary)
+                .frame(width: 26, height: 26)
+                .background(Color.white.opacity(0.08), in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .disabled(disabled)
     }
 
     // MARK: - Right Record Grip
@@ -1493,19 +1639,85 @@ struct ControlsView: View {
             recordButton
                 .frame(maxHeight: .infinity, alignment: .center)
 
-            // Scopes / Histogram Monitor - Positioned directly ABOVE the centered record button
-            if viewModel.showScopes {
-                ScopesContainerView(monitor: viewModel.scopeMonitor)
-                    .alignmentGuide(VerticalAlignment.center) { d in
-                        d[.bottom] + 46 // 34pt (half record button) + 12pt clearance gap
+            // Keep the memory control in the thumb-accessible grip, away from top telemetry.
+            // Hide it while a drawer is open so it cannot intercept drawer interactions.
+            rememberSettingsButton
+                .frame(width: 104)
+                .alignmentGuide(VerticalAlignment.center) { d in
+                    d[.top] - 44
+                }
+                .opacity(viewModel.activePanel == nil ? 1 : 0)
+                .allowsHitTesting(viewModel.activePanel == nil)
+                .accessibilityHidden(viewModel.activePanel != nil)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: viewModel.activePanel == nil)
+
+            // Match the bare bookmark control below Record, including its
+            // 44×40 hit area. Keep scopes clear of the top telemetry bar.
+            Group {
+                if geo.size.height >= 470 {
+                    VStack(spacing: 6) {
+                        if viewModel.showScopes {
+                            ScopesContainerView(monitor: viewModel.scopeMonitor, mode: "Both")
+                        }
+                        screenDimmingButton.frame(width: 104)
                     }
-                    .transition(.asymmetric(
-                        insertion: .opacity.combined(with: .scale(scale: 0.95)),
-                        removal: .opacity
-                    ))
+                } else {
+                    HStack(alignment: .bottom, spacing: 8) {
+                        if viewModel.showScopes {
+                            ScopesContainerView(monitor: viewModel.scopeMonitor, mode: "Both")
+                        }
+                        screenDimmingButton.frame(width: 104)
+                    }
+                }
             }
+            .alignmentGuide(VerticalAlignment.center) { d in d[.bottom] + 46 }
         }
         .padding(.trailing, safeTrailing)
+    }
+
+    private var screenDimmingButton: some View {
+        let dimmed = viewModel.isScreenDimmed
+        return Button {
+            Haptics.selection()
+            viewModel.toggleScreenDimming()
+        } label: {
+            Image(systemName: dimmed ? "sun.min.fill" : "sun.max")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundColor(dimmed ? OwLensTheme.audioNominal : OwLensTheme.textSecondary)
+                .shadow(color: .black.opacity(0.65), radius: 2)
+                .frame(width: 44, height: 40)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Screen dimming")
+        .accessibilityValue(dimmed ? "On" : "Off")
+        .accessibilityHint(dimmed ? "Restore previous brightness" : "Dim screen to at most 15 percent")
+        .accessibilityAddTraits(dimmed ? .isSelected : [])
+    }
+
+    private var rememberSettingsButton: some View {
+        let enabled = viewModel.preferences.rememberSettings
+        let unavailable = viewModel.isRecording || viewModel.isSaving ||
+            viewModel.isSwitchingLens || viewModel.isSwitchingMic
+
+        return Button {
+            Haptics.selection()
+            viewModel.toggleRememberSettings()
+        } label: {
+            Image(systemName: enabled ? "bookmark.fill" : "bookmark")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundColor(enabled ? OwLensTheme.audioNominal : OwLensTheme.textSecondary)
+                .shadow(color: .black.opacity(0.65), radius: 2)
+                .frame(width: 44, height: 40)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Remember last settings")
+        .accessibilityValue(enabled ? "On" : "Off")
+        .accessibilityAddTraits(enabled ? .isSelected : [])
+        .accessibilityHint("Restores your camera configuration on the next launch")
+        .disabled(unavailable)
+        .opacity(unavailable ? 0.5 : 1)
     }
 
     // MARK: - Lens Switcher & Zoom Wheel Layer (Underneath all other UI)
@@ -1578,6 +1790,7 @@ struct ControlsView: View {
     }
 
     private var micShortName: String {
+        if viewModel.isMicUnavailable { return "NO MIC" }
         let name = viewModel.selectedAudioSource.name
         if name.isEmpty || viewModel.selectedAudioSource.portUID == nil { return "MIC" }
         if name == "Built-in Mic" || name == "iPhone" || name == "Built-In Microphone" { return "BUILT-IN" }
@@ -1597,10 +1810,77 @@ struct ControlsView: View {
     private var thermalMessage: String {
         switch viewModel.thermalState {
         case .fair: return "Device Warming"
-        case .serious: return "Thermal throttling — reduced processing quality"
-        case .critical: return "Critical temperature — reduced processing quality"
+        case .serious: return "Device hot — monitoring reduced, recording quality unchanged"
+        case .critical: return "Critical temperature — cool device before recording"
         default: return ""
         }
+    }
+}
+
+private enum EncodingField: Hashable { case codec, bitrate }
+
+private struct EncodingFieldAnchorKey: PreferenceKey {
+    static var defaultValue: [EncodingField: Anchor<CGRect>] { [:] }
+
+    static func reduce(value: inout [EncodingField: Anchor<CGRect>],
+                       nextValue: () -> [EncodingField: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+private struct EncodingOptionButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.background {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.white.opacity(configuration.isPressed ? 0.18 : 0))
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct EncodingMenuControl: View {
+    let title: String
+    let value: String
+    let field: EncodingField
+    let expanded: Bool
+    let enabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.appMono(.medium, size: 9))
+                        .foregroundColor(OwLensTheme.textSecondary)
+                    Text(value)
+                        .font(.appFont(.semiBold, size: 13))
+                        .foregroundColor(OwLensTheme.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: enabled ? (expanded ? "chevron.up" : "chevron.down") : "lock")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(OwLensTheme.textSecondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 44)
+            .frame(maxWidth: .infinity)
+            .glassPanel(cornerRadius: OwLensTheme.radiusCard,
+                        border: expanded ? Color.white.opacity(0.45) : OwLensTheme.glassBorder,
+                        background: expanded ? OwLensTheme.glassBaseLight : OwLensTheme.glassBase,
+                        interactive: enabled)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.6)
+        .accessibilityLabel(title)
+        .accessibilityValue(value + (expanded ? ", expanded" : ""))
+        .accessibilityHint(enabled ? "Opens available options" : "Fixed by codec")
+        .anchorPreference(key: EncodingFieldAnchorKey.self, value: .bounds) { [field: $0] }
     }
 }
 
@@ -1999,13 +2279,34 @@ private struct LensButtonView: View {
     }
 }
 
-/// Isolated scopes container that re-renders only its contents on 10 Hz scope updates,
-/// shielding the parent HUD from redundant body evaluations.
-private struct ScopesContainerView: View {
-    @ObservedObject var monitor: ScopeMonitor
+private struct ZebraStripeIcon: View {
+    let isActive: Bool
 
     var body: some View {
-        ScopesOverlay(data: monitor.scopeData)
+        let stripeColor: Color = isActive ? .white : .gray
+        Canvas { context, size in
+            let bounds = CGRect(origin: .zero, size: size)
+            context.clip(to: Path(roundedRect: bounds, cornerRadius: 2))
+            context.fill(Path(bounds), with: .color(.black))
+            for x in stride(from: -size.height, through: size.width, by: 6.0) {
+                var stripe = Path()
+                stripe.move(to: CGPoint(x: x, y: size.height))
+                stripe.addLine(to: CGPoint(x: x + size.height, y: 0))
+                context.stroke(stripe, with: .color(stripeColor), lineWidth: 3)
+            }
+        }
+        .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(stripeColor.opacity(0.65), lineWidth: 0.7))
+    }
+}
+
+/// Isolated scopes container, shielding the parent HUD from scope updates.
+private struct ScopesContainerView: View {
+    @ObservedObject var monitor: ScopeMonitor
+    let mode: String
+
+    var body: some View {
+        ScopesOverlay(data: monitor.scopeData, mode: mode)
+            .equatable()
     }
 }
 
@@ -2016,7 +2317,10 @@ private struct AudioDeckTile: View {
     let isSelected: Bool
     let isDisabled: Bool
     let isMuted: Bool
+    let isUnavailable: Bool
     let micShortName: String
+    let showStereo: Bool
+    let showClip: Bool
     let action: () -> Void
 
     var body: some View {
@@ -2026,10 +2330,12 @@ private struct AudioDeckTile: View {
                     Text("AUDIO")
                         .font(.appMono(.medium, size: 7))
                         .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.50) : OwLensTheme.textMuted)
-                    if !isMuted {
-                        Circle()
+                    if !isMuted && !isUnavailable {
+                        if showClip && audioMonitor.levels.clipped {
+                            Text("CLIP").font(.appMono(.bold, size: 7)).foregroundColor(.red)
+                        } else { Circle()
                             .fill(audioMonitor.level > 0.85 ? OwLensTheme.audioPeak : (audioMonitor.level > 0.60 ? OwLensTheme.audioWarning : OwLensTheme.audioNominal))
-                            .frame(width: 3.5, height: 3.5)
+                            .frame(width: 3.5, height: 3.5) }
                     }
                 }
 
@@ -2039,36 +2345,21 @@ private struct AudioDeckTile: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
 
-                if isMuted {
-                    Text("MUTED")
+                if isMuted || isUnavailable {
+                    Text(isMuted ? "MUTED" : "RETRY")
                         .font(.appMono(.regular, size: 7))
                         .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.40) : OwLensTheme.textMuted)
                 } else {
-                    // Mini live VU meter bar
-                    GeometryReader { geo in
-                        let fillWidth = max(2, min(geo.size.width, geo.size.width * CGFloat(audioMonitor.level)))
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Color.white.opacity(0.15))
-                            
-                            // Full-span gradient masked to level so low levels stay purely green
-                            LinearGradient(
-                                colors: [OwLensTheme.audioNominal, OwLensTheme.audioWarning, OwLensTheme.audioPeak],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                            .mask(
-                                HStack {
-                                    Rectangle()
-                                        .frame(width: fillWidth)
-                                    Spacer(minLength: 0)
-                                }
-                            )
-                            .clipShape(Capsule())
+                    VStack(spacing: 1) {
+                        if showStereo && audioMonitor.levels.channels > 1 {
+                            meter(audioMonitor.levels.left, peak: audioMonitor.levels.leftPeak)
+                            meter(audioMonitor.levels.right, peak: audioMonitor.levels.rightPeak)
+                        } else {
+                            meter(audioMonitor.level, peak: max(audioMonitor.levels.leftPeak, audioMonitor.levels.rightPeak))
                         }
                     }
-                    .frame(height: 2.5)
                     .padding(.horizontal, 6)
+                    .accessibilityLabel("Audio peak \(Int(AudioMonitor.dbFS(audioMonitor.level))) dBFS")
                 }
             }
             .frame(width: 72, height: 44)
@@ -2078,5 +2369,17 @@ private struct AudioDeckTile: View {
         .buttonStyle(.plain)
         .disabled(isDisabled)
     }
+    private func meter(_ value: Float, peak: Float) -> some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.15))
+                Capsule().fill(value >= 0.95 ? OwLensTheme.audioPeak : (value >= 0.5 ? OwLensTheme.audioWarning : OwLensTheme.audioNominal))
+                    .frame(width: geo.size.width * min(1, max(0, AudioMonitor.meterFraction(value))))
+                if peak > 0 {
+                    Rectangle().fill(Color.white.opacity(0.8)).frame(width: 1)
+                        .offset(x: max(0, min(geo.size.width - 1, geo.size.width * AudioMonitor.meterFraction(peak))))
+                }
+            }
+        }.frame(height: 2.5)
+    }
 }
-

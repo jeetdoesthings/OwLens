@@ -6,10 +6,18 @@ import UIKit
 /// Device tilt for on-screen spirit level (landscape cinema framing).
 @MainActor
 final class LevelMonitor: ObservableObject {
+    private struct Reading {
+        var tiltDegrees: Double = 0
+        var isLevel = true
+    }
+
+    // Publish a coherent reading once, including threshold crossings.
+    @Published private var reading = Reading()
+
     /// Horizon tilt in degrees. 0 = level. Positive = clockwise.
-    @Published private(set) var tiltDegrees: Double = 0
+    var tiltDegrees: Double { reading.tiltDegrees }
     /// True when within ~1.0° of level.
-    @Published private(set) var isLevel: Bool = true
+    var isLevel: Bool { reading.isLevel }
 
     private let motion = CMMotionManager()
     private var isRunning = false
@@ -19,7 +27,7 @@ final class LevelMonitor: ObservableObject {
         isRunning = true
         motion.deviceMotionUpdateInterval = 1.0 / 12.0
         motion.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: .main) { [weak self] data, _ in
-            guard let self, let g = data?.gravity else { return }
+            guard let self, self.isRunning, let g = data?.gravity else { return }
             let interfaceOrientation = UIApplication.shared.connectedScenes
                 .compactMap { $0 as? UIWindowScene }
                 .first?.interfaceOrientation ?? .landscapeRight
@@ -43,8 +51,7 @@ final class LevelMonitor: ObservableObject {
 
             // Deadband threshold prevents sub-pixel noise from spamming SwiftUI renders
             if abs(tilt - self.tiltDegrees) >= 0.15 || newIsLevel != self.isLevel {
-                self.tiltDegrees = tilt
-                self.isLevel = newIsLevel
+                self.reading = Reading(tiltDegrees: tilt, isLevel: newIsLevel)
             }
         }
     }

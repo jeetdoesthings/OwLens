@@ -50,7 +50,30 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         return false
     }
     private let audioOutput = AVCaptureAudioDataOutput()
-    private var device: AVCaptureDevice?
+    // Owned by captureQueue, never changed mid-recording.
+    private var preferredStereoOrientation: AVAudioSession.StereoOrientation = .landscapeRight
+    private var preferredWindNoiseRemoval: Bool?
+    private var preferredAudioZoom = false
+    // Capture callback records the real format; the session's negotiated
+    // sample rate/channel count can differ from AudioDataOutput.
+    private var latestAudioFormat: CMFormatDescription?
+    private var latestAudioFormatHostTime: CFTimeInterval = 0
+    // The active device is also read by the UI and photo delegate. Protect the
+    // reference independently of captureQueue to avoid racing graph replacement.
+    private let deviceLock = NSLock()
+    private var storedDevice: AVCaptureDevice?
+    private var device: AVCaptureDevice? {
+        get {
+            deviceLock.lock()
+            defer { deviceLock.unlock() }
+            return storedDevice
+        }
+        set {
+            deviceLock.lock()
+            storedDevice = newValue
+            deviceLock.unlock()
+        }
+    }
     private var videoInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
     private var captureTimer: DispatchSourceTimer?
@@ -61,6 +84,10 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private var nextUltraWideCaptureAt: DispatchTime = .now()
     private var ultraWidePhaseDeadline: DispatchTime = .now()
     private var pendingSlotWakeTick: UInt64?
+    // Wide/telephoto retries are limited to the first quarter of a 24 Hz tick.
+    // All deadlines and retry scheduling belong exclusively to captureQueue.
+    private var wideTickStartedAt: UInt64 = 0
+    private var lastWideSubmissionAt: UInt64 = 0
     private let captureQueue = DispatchQueue(label: "raw.capture.queue", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "raw.audio.queue", qos: .userInitiated)
 
@@ -75,6 +102,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         var exposureDuration: Double
         var gains: AVCaptureDevice.WhiteBalanceGains
         let submittedHostTime: CFTimeInterval
+        let readinessAtSubmission: Int?
     }
     private var shotStates: [Int64: ShotState] = [:]
     private var isConfigured = false
@@ -101,6 +129,11 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private var recordingPeakSensorRequests = 0
     private var recordingReadinessAttempts: [Int: Int] = [:]
     private var recordingReadinessSubmissions: [Int: Int] = [:]
+    private var recordingReadinessDeferredTicks = 0
+    private var recordingWideRetryAttempts = 0
+    private var recordingWideRetryExpiredTicks = 0
+    private var recordingCaptureErrorCodes: [String: Int] = [:]
+    private var recordingFailedSubmissionReadiness: [Int: Int] = [:]
     private var recordingSensorReleaseCount = 0
     private var recordingSensorReleaseMs = 0.0
     private var recordingSensorReleaseMaxMs = 0.0
@@ -145,6 +178,9 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private let minFrameInterval = 1.0 / CaptureFrameRate.fps24.rawValue
     private var selectedAudioPortUID: String?
     private var audioInputAttached = false
+    // Protected by captureLock; do not forward samples from a stopped graph or
+    // while its microphone input is being replaced.
+    private var audioDeliveryEnabled = false
     private var isReconfiguringAudio = false
     /// Whether the capture timer runs in recording mode (tighter settings).
     private var isRecordingMode = false
@@ -154,6 +190,8 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private var bayerPoolW: Int = 0
     private var bayerPoolH: Int = 0
     private var bayerPoolFormat: OSType = 0
+    // Only accessed from copyBayerPixelBuffer under photoProcessingLock.
+    private var bayerBlitDescriptors: (width: Int, height: Int, source: MTLTextureDescriptor, destination: MTLTextureDescriptor)?
     private let metalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
     private lazy var blitCommandQueue: MTLCommandQueue? = metalDevice?.makeCommandQueue()
     /// Shared Metal command queue from MetalPipeline. When set, copyBayerPixelBuffer enqueues
@@ -176,10 +214,30 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private func usesLowLatencyPath(for camera: AVCaptureDevice?) -> Bool {
         hardwareModel == "iPhone13,3" && camera?.deviceType == .builtInUltraWideCamera
     }
+    /// Wide and telephoto on iPhone 12 Pro share the readiness-aware
+    /// recording policy. Ultra-wide retains its separate slot-driven path.
+    static func supportsReadinessPacing(hardware: String, lens: AVCaptureDevice.DeviceType) -> Bool {
+        hardware == "iPhone13,3" &&
+            (lens == .builtInWideAngleCamera || lens == .builtInTelephotoCamera)
+    }
+
+    /// Allow one additional outstanding exposure during recording only.
+    /// Keep preview, other devices, ISP capacity, and RAW settings unchanged.
+    static func sensorRequestLimit(hardware: String, lens: AVCaptureDevice.DeviceType,
+                                   recording: Bool, baseline: Int) -> Int {
+        guard hardware == "iPhone13,3" else { return baseline }
+        if lens == .builtInUltraWideCamera { return 3 }
+        if recording && supportsReadinessPacing(hardware: hardware, lens: lens) { return 3 }
+        return baseline
+    }
+
     private var cachedLSC: SIMD4<Float> = .zero
     private let gainMapLock = OSAllocatedUnfairLock()
     private var cachedGainMapsByLens: [String: DNGGainMap] = [:]
     private var attemptedGainMapLenses: Set<String> = []
+    // Accessed only by the serialized photo processing callback. Avoid
+    // allocating the same lens/resolution identifier on every RAW frame.
+    private var lastGainMapIdentity: (lensID: String, width: Int, height: Int, cacheID: String)?
     private var lastWBGains: AVCaptureDevice.WhiteBalanceGains?
     private var targetKelvin: Float?
     private var targetTint: Float?
@@ -212,7 +270,14 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         rawHeight: Int
     ) -> DNGGainMap? {
         guard !lensID.isEmpty else { return nil }
-        let cacheID = "\(lensID)_\(rawWidth)x\(rawHeight)"
+        let cacheID: String
+        if let identity = lastGainMapIdentity, identity.lensID == lensID,
+           identity.width == rawWidth, identity.height == rawHeight {
+            cacheID = identity.cacheID
+        } else {
+            cacheID = "\(lensID)_\(rawWidth)x\(rawHeight)"
+            lastGainMapIdentity = (lensID, rawWidth, rawHeight, cacheID)
+        }
         let recordingActive = captureLock.withLock { isRecordingMode }
         let (existing, shouldExtract) = gainMapLock.withLock { () -> (DNGGainMap?, Bool) in
             let cached = cachedGainMapsByLens[lensID].flatMap { $0.cacheID == cacheID ? $0 : nil }
@@ -318,6 +383,15 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                     guard session.isRunning else {
                         throw NSError(domain: "OwLens", code: 10, userInfo: [NSLocalizedDescriptionKey: "Camera session could not restart"])
                     }
+                    if audioInput != nil {
+                        let audioSession = AVAudioSession.sharedInstance()
+                        if let port = audioSession.currentRoute.inputs.first {
+                            configureStereoRoute(port, session: audioSession)
+                            requestNativeAudioChannels(session: audioSession)
+                            applyStereoAudioOptionsOnQueue()
+                        }
+                    }
+                    setAudioDeliveryEnabledOnQueue(true)
                     startFrameTimer()
                 }
                 DispatchQueue.main.async { completion(nil) }
@@ -333,6 +407,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private func resetGraphOnQueue() {
         isConfigured = false
         wantsRunningSession = false
+        setAudioDeliveryEnabledOnQueue(false)
         captureTimer?.cancel()
         captureTimer = nil
         timerGeneration &+= 1
@@ -348,7 +423,11 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         audioInput = nil
         device = nil
         selectedAudioPortUID = nil
-        captureLock.withLock { audioInputAttached = false }
+        captureLock.withLock {
+            audioInputAttached = false
+            latestAudioFormat = nil
+            latestAudioFormatHostTime = 0
+        }
         rawPixelFormat = 0
         formatCFAPattern = 0
         cachedLSC = .zero
@@ -485,6 +564,12 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         } else if audioInput != nil, let builtIn = audioSession.availableInputs?.first(where: { $0.portType == .builtInMic }) {
             selectedAudioPortUID = builtIn.uid
             try? audioSession.setPreferredInput(builtIn)
+        }
+
+        if audioInput != nil, let port = audioSession.currentRoute.inputs.first {
+            configureStereoRoute(port, session: audioSession)
+            requestNativeAudioChannels(session: audioSession)
+            applyStereoAudioOptionsOnQueue()
         }
 
         completed = true
@@ -1047,6 +1132,11 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 DispatchQueue.main.async { completion?(error) }
                 return
             }
+            guard !self.captureLock.withLock({ self.isRecordingMode }) else {
+                let error = NSError(domain: "OwLens", code: 9, userInfo: [NSLocalizedDescriptionKey: "Stop recording before switching lenses"])
+                DispatchQueue.main.async { completion?(error) }
+                return
+            }
             if uniqueID == self.device?.uniqueID {
                 DispatchQueue.main.async { completion?(nil) }
                 return
@@ -1179,7 +1269,9 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         let audioSession = AVAudioSession.sharedInstance()
 
         var seen = Set<String>()
-        for port in audioSession.availableInputs ?? [] {
+        // Route enumeration can briefly be empty during startup or interruptions.
+        // An already-routed input is valid evidence even before availableInputs catches up.
+        for port in (audioSession.availableInputs ?? []) + audioSession.currentRoute.inputs {
             guard !seen.contains(port.uid) else { continue }
             seen.insert(port.uid)
             let name: String
@@ -1200,8 +1292,12 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         return options
     }
 
+    var hasAttachedAudioInput: Bool {
+        captureLock.withLock { audioInputAttached }
+    }
+
     var currentAudioPortUID: String? {
-        guard captureLock.withLock({ audioInputAttached }) else { return nil }
+        guard hasAttachedAudioInput else { return nil }
         return AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
     }
 
@@ -1216,25 +1312,38 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 DispatchQueue.main.async { completion?(error) }
                 return
             }
-            if portUID == self.selectedAudioPortUID && portUID == self.currentAudioPortUID,
+            guard !self.captureLock.withLock({ self.isRecordingMode }) else {
+                let error = NSError(domain: "OwLens", code: 9, userInfo: [NSLocalizedDescriptionKey: "Stop recording before switching audio sources"])
+                DispatchQueue.main.async { completion?(error) }
+                return
+            }
+            if portUID == self.currentAudioPortUID,
                (portUID != nil) == (self.audioInput != nil) {
+                self.selectedAudioPortUID = portUID
                 DispatchQueue.main.async { completion?(nil) }
                 return
             }
 
             self.isReconfiguringAudio = true
-            self.waitForInFlightClear(timeout: 0.4)
+            self.setAudioDeliveryEnabledOnQueue(false)
             self.captureTimer?.cancel()
             self.captureTimer = nil
+            self.timerGeneration &+= 1
+            self.captureTickID &+= 1
+            self.waitForInFlightClear(timeout: 0.4)
 
             let wasRunning = self.session.isRunning
             let audioSession = AVAudioSession.sharedInstance()
+            defer {
+                self.setAudioDeliveryEnabledOnQueue(wasRunning && self.session.isRunning)
+            }
 
             do {
                 try audioSession.setActive(true, options: [])
 
                 if let portUID {
-                    guard let port = audioSession.availableInputs?.first(where: { $0.uid == portUID }) else {
+                    let selectablePort = audioSession.availableInputs?.first(where: { $0.uid == portUID })
+                    guard let port = selectablePort ?? audioSession.currentRoute.inputs.first(where: { $0.uid == portUID }) else {
                         self.isReconfiguringAudio = false
                         if wasRunning { self.startFrameTimer() }
                         let err = NSError(domain: "OwLens", code: 5, userInfo: [NSLocalizedDescriptionKey: "Mic port not found — reconnect"])
@@ -1248,19 +1357,19 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                     }
                     let previousPort = audioSession.preferredInput
                     // Force the audio session's preferred input to the selected hardware port
-                    try audioSession.setPreferredInput(port)
-
-                    // If it's the built-in mic, configure back microphone data source (facing scene)
-                    if port.portType == .builtInMic, let dataSources = port.dataSources {
-                        if let backSource = dataSources.first(where: { $0.orientation == .back }) ?? dataSources.first {
-                            try? port.setPreferredDataSource(backSource)
-                        }
+                    if let selectablePort {
+                        try audioSession.setPreferredInput(selectablePort)
                     }
+
+                    // Configure the rear stereo beamformer where available;
+                    // external inputs retain their own hardware channel layout.
+                    self.configureStereoRoute(port, session: audioSession)
 
                     // Re-bind the capture session audio input so mediaserverd binds to the new route
                     let replacement: AVCaptureDeviceInput
                     do {
                         replacement = try AVCaptureDeviceInput(device: mic)
+                        self.configureStereoCaptureInput(replacement)
                     } catch {
                         try? audioSession.setPreferredInput(previousPort)
                         throw error
@@ -1288,6 +1397,8 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                     self.captureLock.withLock { self.audioInputAttached = true }
 
                     self.selectedAudioPortUID = portUID
+                    self.requestNativeAudioChannels(session: audioSession)
+                    self.applyStereoAudioOptionsOnQueue()
                     print("[CaptureController] Audio port switched to: \(port.portName) (\(port.portType.rawValue)) uid=\(port.uid), activeRoute=\(audioSession.currentRoute.inputs.first?.portName ?? "none")")
                 } else {
                     try? audioSession.setPreferredInput(nil)
@@ -1305,10 +1416,12 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 }
 
                 self.isReconfiguringAudio = false
+                self.clearObservedAudioFormat()
                 if wasRunning { self.startFrameTimer() }
                 DispatchQueue.main.async { completion?(nil) }
             } catch {
                 self.isReconfiguringAudio = false
+                self.clearObservedAudioFormat()
                 if wasRunning { self.startFrameTimer() }
                 print("[CaptureController] Audio switch failed: \(error)")
                 DispatchQueue.main.async { completion?(error) }
@@ -1316,8 +1429,240 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// iOS 18+ exposes a dedicated stereo capture mode. Older devices/OSes
+    /// can still use the supported AVAudioSession stereo polar pattern.
+    private func configureStereoCaptureInput(_ input: AVCaptureDeviceInput) {
+        if #available(iOS 18.0, *), input.isMultichannelAudioModeSupported(.stereo) {
+            input.multichannelAudioMode = .stereo
+            if input.isWindNoiseRemovalSupported, let preferredWindNoiseRemoval {
+                input.isWindNoiseRemovalEnabled = preferredWindNoiseRemoval
+            }
+            if #available(iOS 26.4, *), input.isAudioZoomSupported {
+                input.isAudioZoomEnabled = preferredAudioZoom
+            }
+        }
+    }
+
+    /// Controls apply only to a supported built-in stereo microphone. External
+    /// inputs keep their hardware processing and are never advertised as
+    /// supporting these camera-specific options.
+    private var activeBuiltInStereoInput: AVCaptureDeviceInput? {
+        guard #available(iOS 18.0, *),
+              AVAudioSession.sharedInstance().currentRoute.inputs.first?.portType == .builtInMic,
+              let input = audioInput, input.multichannelAudioMode == .stereo else { return nil }
+        return input
+    }
+
+    var supportsWindNoiseRemoval: Bool {
+        captureQueue.sync {
+            if #available(iOS 18.0, *) { return activeBuiltInStereoInput?.isWindNoiseRemovalSupported == true }
+            return false
+        }
+    }
+
+    var supportsAudioZoom: Bool {
+        captureQueue.sync {
+            if #available(iOS 26.4, *) { return activeBuiltInStereoInput?.isAudioZoomSupported == true }
+            return false
+        }
+    }
+
+    var isWindNoiseRemovalEnabled: Bool {
+        captureQueue.sync {
+            if #available(iOS 18.0, *), let input = activeBuiltInStereoInput,
+               input.isWindNoiseRemovalSupported { return input.isWindNoiseRemovalEnabled }
+            return false
+        }
+    }
+
+    var isAudioZoomEnabled: Bool {
+        captureQueue.sync {
+            if #available(iOS 26.4, *), let input = activeBuiltInStereoInput,
+               input.isAudioZoomSupported { return input.isAudioZoomEnabled }
+            return false
+        }
+    }
+
+    func setWindNoiseRemovalEnabled(_ enabled: Bool) {
+        captureQueue.async { [weak self] in
+            guard let self, !self.captureLock.withLock({ self.isRecordingMode }) else { return }
+            self.preferredWindNoiseRemoval = enabled
+            self.applyStereoAudioOptionsOnQueue()
+        }
+    }
+
+    func setAudioZoomEnabled(_ enabled: Bool) {
+        captureQueue.async { [weak self] in
+            guard let self, !self.captureLock.withLock({ self.isRecordingMode }) else { return }
+            self.preferredAudioZoom = enabled
+            self.applyStereoAudioOptionsOnQueue()
+        }
+    }
+
+    private func applyStereoAudioOptionsOnQueue() {
+        guard #available(iOS 18.0, *), let input = activeBuiltInStereoInput else { return }
+        if input.isWindNoiseRemovalSupported, let preferredWindNoiseRemoval,
+           input.isWindNoiseRemovalEnabled != preferredWindNoiseRemoval {
+            input.isWindNoiseRemovalEnabled = preferredWindNoiseRemoval
+        }
+        if #available(iOS 26.4, *), input.isAudioZoomSupported,
+           input.isAudioZoomEnabled != preferredAudioZoom {
+            input.isAudioZoomEnabled = preferredAudioZoom
+        }
+    }
+
+    private func clearObservedAudioFormat() {
+        captureLock.withLock {
+            latestAudioFormat = nil
+            latestAudioFormatHostTime = 0
+        }
+    }
+
+    private func setAudioDeliveryEnabledOnQueue(_ enabled: Bool) {
+        captureLock.withLock {
+            audioDeliveryEnabled = enabled
+            if !enabled {
+                latestAudioFormat = nil
+                latestAudioFormatHostTime = 0
+            }
+        }
+    }
+
+    /// Observed live sample format, used for UI and storage estimates only.
+    /// The PCM writer establishes its format from the actual take.
+    var currentAudioFormat: CMFormatDescription? {
+        captureQueue.sync { observedAudioFormatOnQueue() }
+    }
+
+    private func observedAudioFormatOnQueue() -> CMFormatDescription? {
+        // A disconnected accessory can fall back to the built-in microphone
+        // without an explicit selectAudioSource call. Discard the old format
+        // once, then let live samples establish the new route's format.
+        let currentUID = currentAudioPortUID
+        if selectedAudioPortUID != currentUID {
+            selectedAudioPortUID = currentUID
+            clearObservedAudioFormat()
+        }
+        guard currentUID != nil else { return nil }
+        return captureLock.withLock {
+            guard CACurrentMediaTime() - latestAudioFormatHostTime <= 1 else { return nil }
+            return latestAudioFormat
+        }
+    }
+
+    var currentAudioChannelCount: Int {
+        captureQueue.sync {
+            if let description = observedAudioFormatOnQueue(),
+               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee {
+                return Int(asbd.mChannelsPerFrame)
+            }
+            guard audioInput != nil else { return 0 }
+            return AVAudioSession.sharedInstance().inputNumberOfChannels
+        }
+    }
+
+    var currentAudioSampleRate: Double {
+        captureQueue.sync {
+            if let description = observedAudioFormatOnQueue(),
+               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee {
+                return asbd.mSampleRate
+            }
+            guard audioInput != nil else { return 0 }
+            return AVAudioSession.sharedInstance().sampleRate
+        }
+    }
+
+    var currentAudioBitDepth: Int {
+        guard let description = currentAudioFormat,
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee else { return 0 }
+        return Int(asbd.mBitsPerChannel)
+    }
+
+    var currentAudioBytesPerFrame: Int {
+        guard let description = currentAudioFormat,
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee else { return 0 }
+        let planes = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0 ? asbd.mChannelsPerFrame : 1
+        return Int(asbd.mBytesPerFrame) * Int(planes)
+    }
+
+    private func configureStereoRoute(_ port: AVAudioSessionPortDescription, session audioSession: AVAudioSession) {
+        guard port.portType == .builtInMic else { return }
+        let sources = port.dataSources ?? []
+        let rearStereo = sources.first { $0.orientation == .back && ($0.supportedPolarPatterns ?? []).contains(.stereo) }
+        let stereoSource = rearStereo ?? sources.first { ($0.supportedPolarPatterns ?? []).contains(.stereo) }
+        do {
+            if let stereoSource {
+                if stereoSource.preferredPolarPattern != .stereo {
+                    try stereoSource.setPreferredPolarPattern(.stereo)
+                }
+                if port.preferredDataSource?.dataSourceID != stereoSource.dataSourceID {
+                    try port.setPreferredDataSource(stereoSource)
+                }
+                if audioSession.preferredInputOrientation != preferredStereoOrientation {
+                    try audioSession.setPreferredInputOrientation(preferredStereoOrientation)
+                }
+            } else if let rear = sources.first(where: { $0.orientation == .back }) {
+                if port.preferredDataSource?.dataSourceID != rear.dataSourceID {
+                    try port.setPreferredDataSource(rear)
+                }
+            }
+        } catch {
+            // An unavailable stereo pattern must not prevent recording audio.
+            print("[CaptureController] Stereo microphone preference unavailable: \(error.localizedDescription)")
+        }
+    }
+
+    private func requestNativeAudioChannels(session audioSession: AVAudioSession) {
+        let supported = audioSession.maximumInputNumberOfChannels
+        guard supported > 0, !audioSession.currentRoute.inputs.isEmpty else { return }
+        let channels = min(2, supported)
+        if audioSession.preferredInputNumberOfChannels != channels {
+            do { try audioSession.setPreferredInputNumberOfChannels(channels) }
+            catch { print("[CaptureController] Preferred audio channel count unavailable: \(error.localizedDescription)") }
+        }
+        print("[CaptureController] Audio route=\(audioSession.currentRoute.inputs.first?.portName ?? "unknown") channels=\(audioSession.inputNumberOfChannels)/\(supported) sampleRate=\(audioSession.sampleRate)")
+    }
+
+    /// Called only while idle. Keep the stereo field aligned with the physical
+    /// landscape orientation used for the recorded image, without rotating it
+    /// during a take or reconfiguring the capture graph.
+    func setStereoOrientation(_ orientation: AVAudioSession.StereoOrientation) {
+        captureQueue.async { [weak self] in
+            guard let self, !self.captureLock.withLock({ self.isRecordingMode }) else { return }
+            self.applyStereoOrientationOnQueue(orientation)
+        }
+    }
+
+    private func applyStereoOrientationOnQueue(_ orientation: AVAudioSession.StereoOrientation) {
+        preferredStereoOrientation = orientation
+        let audioSession = AVAudioSession.sharedInstance()
+        guard audioInput != nil, audioSession.currentRoute.inputs.first?.portType == .builtInMic,
+              audioSession.preferredInputOrientation != orientation else { return }
+        do { try audioSession.setPreferredInputOrientation(orientation) }
+        catch { print("[CaptureController] Stereo orientation unavailable: \(error.localizedDescription)") }
+    }
+
+    /// Choose the writer layout once at the start of a take. Keep stereo for
+    /// built-in inputs (the capture output may have a different channel count
+    /// from the audio-session route). Genuine mono accessories remain mono.
+    func prepareAudioForRecording(orientation: AVAudioSession.StereoOrientation) -> Int {
+        captureQueue.sync {
+            applyStereoOrientationOnQueue(orientation)
+            applyStereoAudioOptionsOnQueue()
+            let audioSession = AVAudioSession.sharedInstance()
+            let builtIn = audioSession.currentRoute.inputs.first?.portType == .builtInMic
+            return Self.aacChannelCount(builtIn: builtIn, routeChannels: audioSession.inputNumberOfChannels)
+        }
+    }
+
+    static func aacChannelCount(builtIn: Bool, routeChannels: Int) -> Int {
+        // Unknown layouts keep the established stereo writer configuration.
+        builtIn || routeChannels != 1 ? 2 : 1
+    }
+
     private func attachAudioDevice(_ mic: AVCaptureDevice) throws {
         let input = try AVCaptureDeviceInput(device: mic)
+        configureStereoCaptureInput(input)
         guard session.canAddInput(input) else {
             throw NSError(domain: "OwLens", code: 6, userInfo: [NSLocalizedDescriptionKey: "Cannot add mic input"])
         }
@@ -1450,7 +1795,18 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             guard let self else { return }
             guard self.isConfigured, self.device != nil, self.rawPixelFormat != 0 else { return }
             self.wantsRunningSession = true
-            if !self.session.isRunning { self.session.startRunning() }
+            if !self.session.isRunning {
+                self.session.startRunning()
+                if self.audioInput != nil {
+                    let audioSession = AVAudioSession.sharedInstance()
+                    if let port = audioSession.currentRoute.inputs.first {
+                        self.configureStereoRoute(port, session: audioSession)
+                        self.requestNativeAudioChannels(session: audioSession)
+                        self.applyStereoAudioOptionsOnQueue()
+                    }
+                }
+            }
+            self.setAudioDeliveryEnabledOnQueue(self.session.isRunning)
             self.startFrameTimer()
         }
     }
@@ -1459,12 +1815,14 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         captureQueue.async { [weak self] in
             guard let self else { return }
             self.wantsRunningSession = false
+            self.setAudioDeliveryEnabledOnQueue(false)
             self.captureTimer?.cancel()
             self.captureTimer = nil
             self.timerGeneration &+= 1
             self.captureTickID &+= 1
             self.invalidatePendingCaptures()
             if self.session.isRunning { self.session.stopRunning() }
+            self.clearObservedAudioFormat()
         }
     }
 
@@ -1498,7 +1856,9 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     /// Adjust capture pipeline behavior for recording.
     /// Maintains a deep pipeline so sensor exposure and RAW delivery overlap.
     /// Must be called from the main thread.
-    func setRecordingMode(_ recording: Bool) {
+    func setRecordingMode(_ recording: Bool, onStarted: (@Sendable (UInt64) -> Void)? = nil) {
+        // Serialize session tagging and ID publication with RAW submissions.
+        captureQueue.sync {
         captureLock.withLock {
             isRecordingMode = recording
             if recording {
@@ -1508,6 +1868,11 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 recordingPeakSensorRequests = 0
                 recordingReadinessAttempts.removeAll(keepingCapacity: true)
                 recordingReadinessSubmissions.removeAll(keepingCapacity: true)
+                recordingReadinessDeferredTicks = 0
+                recordingWideRetryAttempts = 0
+                recordingWideRetryExpiredTicks = 0
+                recordingCaptureErrorCodes.removeAll(keepingCapacity: true)
+                recordingFailedSubmissionReadiness.removeAll(keepingCapacity: true)
                 recordingSensorReleaseCount = 0
                 recordingSensorReleaseMs = 0
                 recordingSensorReleaseMaxMs = 0
@@ -1549,6 +1914,9 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 currentRecordingSessionID = 0
             }
         }
+            // Publish the writer's session ID before the capture queue is released.
+            if recording { onStarted?(captureLock.withLock { currentRecordingSessionID }) }
+        }
     }
 
     /// Read after the recording tail has drained, not at the stop-button tap.
@@ -1572,6 +1940,13 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 "peakSensorRequests": String(recordingPeakSensorRequests),
                 "readinessAttempts": Self.readinessSummary(recordingReadinessAttempts),
                 "readinessSubmissions": Self.readinessSummary(recordingReadinessSubmissions),
+                "readinessDeferredTicks": String(recordingReadinessDeferredTicks),
+                "wideRetryAttempts": String(recordingWideRetryAttempts),
+                "wideRetryExpiredTicks": String(recordingWideRetryExpiredTicks),
+                "captureErrorCodes": recordingCaptureErrorCodes.keys.sorted().map {
+                    "\($0)=\(recordingCaptureErrorCodes[$0, default: 0])"
+                }.joined(separator: ", "),
+                "failedSubmissionReadiness": Self.readinessSummary(recordingFailedSubmissionReadiness),
                 "meanSensorReleaseMs": String(recordingSensorReleaseMs / Double(max(1, recordingSensorReleaseCount))),
                 "maxSensorReleaseMs": String(recordingSensorReleaseMaxMs),
                 "sensorReleaseCount": String(recordingSensorReleaseCount),
@@ -1607,11 +1982,42 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         return (phase, max(phase, submitted + interval * 3 / 4))
     }
 
+    /// Retry a blocked wide/telephoto tick briefly, without creating a burst
+    /// or pushing the next nominal timer tick late. No retry after the window.
+    static func wideRetryDeadline(tickStart: UInt64, now: UInt64,
+                                  lastSubmitted: UInt64, interval: UInt64) -> UInt64? {
+        guard interval > 0, now >= tickStart else { return nil }
+        let latest = tickStart + interval / 4
+        let earliest = max(now + 2_000_000, lastSubmitted + interval * 3 / 4)
+        return earliest <= latest ? earliest : nil
+    }
+
+    private func scheduleWideRetry(tickID: UInt64, recordingID: UInt64) {
+        let interval = UInt64(minFrameInterval * 1_000_000_000)
+        guard let retry = Self.wideRetryDeadline(tickStart: wideTickStartedAt,
+                now: DispatchTime.now().uptimeNanoseconds,
+                lastSubmitted: lastWideSubmissionAt, interval: interval) else {
+            captureLock.withLock {
+                if currentRecordingSessionID == recordingID { recordingWideRetryExpiredTicks += 1 }
+            }
+            return
+        }
+        let generation = timerGeneration
+        // Only one retry is scheduled from each failed attempt. An intervening
+        // timer tick, graph restart or recording stop invalidates this work.
+        captureQueue.asyncAfter(deadline: DispatchTime(uptimeNanoseconds: retry)) { [weak self] in
+            guard let self, self.timerGeneration == generation,
+                  self.captureTickID == tickID else { return }
+            self.captureOneRawFrame(tickID: tickID, recoveringSlot: true,
+                                    wideRetrySessionID: recordingID)
+        }
+    }
+
     // MARK: - Continuous RAW Capture Loop
 
     private func startFrameTimer() {
         // Don't start if session isn't running (can happen during configuration changes)
-        guard isConfigured, wantsRunningSession, session.isRunning, let camera = device, rawPixelFormat != 0 else { return }
+        guard isConfigured, wantsRunningSession, session.isRunning, !session.isInterrupted, let camera = device, rawPixelFormat != 0 else { return }
         captureTimer?.cancel()
         captureTimer = nil
         guard restoreRequestedExposure(on: camera) else { return }
@@ -1622,6 +2028,8 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         captureLock.withLock { pendingSlotWakeTick = nil }
         nextUltraWideCaptureAt = .now()
         ultraWidePhaseDeadline = nextUltraWideCaptureAt
+        wideTickStartedAt = 0
+        lastWideSubmissionAt = 0
         let timer = DispatchSource.makeTimerSource(queue: captureQueue)
         if slotDriven {
             timer.schedule(deadline: nextUltraWideCaptureAt, leeway: .nanoseconds(500_000))
@@ -1640,6 +2048,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 guard now >= self.nextUltraWideCaptureAt else { return }
             }
             self.captureTickID &+= 1
+            self.wideTickStartedAt = DispatchTime.now().uptimeNanoseconds
             self.captureOneRawFrame(tickID: self.captureTickID)
         }
         timer.resume()
@@ -1647,9 +2056,10 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         print("[CaptureController] Capture burst → \(targetFPS) fps (interval \(String(format: "%.3f", minFrameInterval))s)")
     }
 
-    private func captureOneRawFrame(tickID: UInt64, recoveringSlot: Bool = false) {
+    private func captureOneRawFrame(tickID: UInt64, recoveringSlot: Bool = false,
+                                    wideRetrySessionID: UInt64? = nil) {
         if isReconfiguringAudio { return }
-        guard isConfigured, wantsRunningSession, session.isRunning, !isReconfiguringSession, captureTimer != nil,
+        guard isConfigured, wantsRunningSession, session.isRunning, !session.isInterrupted, !isReconfiguringSession, captureTimer != nil,
               tickID == captureTickID, let camera = device else { return }
         let slotDriven = usesLowLatencyPath(for: camera)
         if slotDriven && DispatchTime.now() < nextUltraWideCaptureAt { return }
@@ -1681,31 +2091,54 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 
         // Only captureQueue submits requests; delegates only release slots.
         // Avoid constructing settings or reading device metadata when busy.
-        // The iPhone 12 Pro ultra-wide benefits modestly from one additional
-        // outstanding request. Keep the original ISP cap and 24 Hz pacing.
-        let sensorLimit = slotDriven ? 3 : maxSensorInFlight
-        // Observe readiness, don't gate on it: changing both policies would
-        // confound the queue-depth comparison. This is a bounded burst, not
-        // a guarantee that AVFoundation will service all requests promptly.
-        let readiness = slotDriven ? Int(photoOutput.captureReadiness.rawValue) : nil
-        let canCapture = captureLock.withLock {
+        let lensType = camera.deviceType
+        let measureWide = Self.supportsReadinessPacing(hardware: hardwareModel, lens: lensType)
+        let wideRecordingID: UInt64 = measureWide ? captureLock.withLock { currentRecordingSessionID } : 0
+        let gateWide = wideRecordingID != 0
+        let now = DispatchTime.now().uptimeNanoseconds
+        let period = UInt64(minFrameInterval * 1_000_000_000)
+        if let retryID = wideRetrySessionID {
+            guard gateWide, retryID == wideRecordingID else { return }
+            let inWindow = now <= wideTickStartedAt + period / 4
+            captureLock.withLock {
+                if currentRecordingSessionID == retryID {
+                    recordingWideRetryAttempts += 1
+                    if !inWindow { recordingWideRetryExpiredTicks += 1 }
+                }
+            }
+            guard inWindow else { return }
+        }
+        // The ultrawide's readiness is normally notReadyMomentarily; preserve
+        // its existing policy. Use readiness gating for wide and telephoto recording.
+        let readiness = (slotDriven || measureWide) ? Int(photoOutput.captureReadiness.rawValue) : nil
+        let ready = readiness == Int(AVCapturePhotoOutput.CaptureReadiness.ready.rawValue)
+        let tooSoon = gateWide && lastWideSubmissionAt > 0 &&
+            now < lastWideSubmissionAt + period * 3 / 4
+        let (canCapture, sensorLimit) = captureLock.withLock {
+            let sensorLimit = Self.sensorRequestLimit(hardware: hardwareModel,
+                lens: lensType, recording: isRecordingMode, baseline: maxSensorInFlight)
             if isRecordingMode, let readiness {
                 recordingReadinessAttempts[readiness, default: 0] += 1
             }
             let sensorBusy = sensorActiveIDs.count >= sensorLimit
             let ispBusy = activeCaptureIDs.count >= maxISPInFlight
-            if sensorBusy || ispBusy {
+            let readinessBlocked = gateWide && !ready
+            if sensorBusy || ispBusy || readinessBlocked || tooSoon {
                 if isRecordingMode && !recoveringSlot {
                     if sensorBusy { recordingSensorBusyTicks += 1 }
                     if ispBusy { recordingISPBusyTicks += 1 }
+                    if readinessBlocked { recordingReadinessDeferredTicks += 1 }
                 }
                 if slotDriven { pendingSlotWakeTick = tickID }
-                return false
+                return (false, sensorLimit)
             }
             pendingSlotWakeTick = nil
-            return true
+            return (true, sensorLimit)
         }
-        guard canCapture else { return }
+        guard canCapture else {
+            if gateWide { scheduleWideRetry(tickID: tickID, recordingID: wideRecordingID) }
+            return
+        }
 
         // Unique settings object every shot (required). Type matches prepared array.
         let settings = makeRAWPhotoSettings()
@@ -1719,8 +2152,12 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         let shot = ShotState(camera: camera, iso: iso,
                              exposureDuration: exposure,
                              gains: gains,
-                             submittedHostTime: submittedHostTime)
-        captureLock.withLock {
+                             submittedHostTime: submittedHostTime,
+                             readinessAtSubmission: readiness)
+        // A queued retry must never be converted into a request for a newer
+        // recording or for standby after the user stops.
+        let accepted = captureLock.withLock {
+            if let retryID = wideRetrySessionID, retryID != currentRecordingSessionID { return false }
             _ = activeCaptureIDs.insert(settings.uniqueID)
             _ = sensorActiveIDs.insert(settings.uniqueID)
             shotStates[settings.uniqueID] = shot
@@ -1737,7 +2174,10 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 recordingVideoMaxDuration = maxDuration
                 if recoveringSlot { recordingRecoveredTicks += 1 }
             }
+            return true
         }
+        guard accepted else { return }
+        if measureWide { lastWideSubmissionAt = submittedAt.uptimeNanoseconds }
         if slotDriven {
             let next = Self.nextCaptureDeadline(
                 previous: ultraWidePhaseDeadline.uptimeNanoseconds,
@@ -1865,23 +2305,22 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             let srcSurface = srcSurfaceRef.takeUnretainedValue()
             let dstSurface = dstSurfaceRef.takeUnretainedValue()
 
-            let desc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .r16Unorm,
-                width: width,
-                height: height,
-                mipmapped: false
-            )
-            desc.storageMode = .shared
-            desc.usage = [.shaderRead]
-
-            let dstDesc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .r16Unorm,
-                width: width,
-                height: height,
-                mipmapped: false
-            )
-            dstDesc.storageMode = .shared
-            dstDesc.usage = [.shaderRead, .shaderWrite]
+            let desc: MTLTextureDescriptor
+            let dstDesc: MTLTextureDescriptor
+            if let cached = bayerBlitDescriptors, cached.width == width, cached.height == height {
+                desc = cached.source
+                dstDesc = cached.destination
+            } else {
+                desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .r16Unorm, width: width, height: height, mipmapped: false)
+                desc.storageMode = .shared
+                desc.usage = [.shaderRead]
+                dstDesc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .r16Unorm, width: width, height: height, mipmapped: false)
+                dstDesc.storageMode = .shared
+                dstDesc.usage = [.shaderRead, .shaderWrite]
+                bayerBlitDescriptors = (width, height, desc, dstDesc)
+            }
 
             if let srcTex = device.makeTexture(descriptor: desc, iosurface: srcSurface, plane: 0),
                let dstTex = device.makeTexture(descriptor: dstDesc, iosurface: dstSurface, plane: 0),
@@ -1965,6 +2404,9 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
             captureLock.withLock {
                 if captureSessionIDs[resolvedSettings.uniqueID] == recordingSessionCounter {
                     recordingFinishErrors += 1
+                    let nsError = error as NSError
+                    let key = "finish:\(nsError.domain):\(nsError.code)"
+                    recordingCaptureErrorCodes[key, default: 0] += 1
                 }
             }
             print("[CaptureController] didFinishCaptureFor error: \(error.localizedDescription)")
@@ -1987,23 +2429,34 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         }) else { return }
         let camera = shot.camera
         let lensID = camera.uniqueID
+        // Processing cannot precede sensor readout. Recover the slot even if
+        // AVFoundation omitted didCapturePhotoFor for a failed capture.
+        releaseSensorSlot(for: requestID)
         defer {
             releaseISPSlot(for: photo.resolvedSettings.uniqueID)
         }
 
         if let error {
             captureLock.withLock {
-                if captureSessionIDs[requestID] == recordingSessionCounter { recordingPhotoErrors += 1 }
+                if captureSessionIDs[requestID] == recordingSessionCounter {
+                    recordingPhotoErrors += 1
+                    let nsError = error as NSError
+                    let key = "photo:\(nsError.domain):\(nsError.code)"
+                    recordingCaptureErrorCodes[key, default: 0] += 1
+                    if let readiness = shot.readinessAtSubmission {
+                        recordingFailedSubmissionReadiness[readiness, default: 0] += 1
+                    }
+                }
             }
             print("[CaptureController] Capture error: \(error.localizedDescription)")
             return
         }
 
-        guard let systemBuffer = photo.pixelBuffer else {
+        guard photo.isRawPhoto, let systemBuffer = photo.pixelBuffer else {
             captureLock.withLock {
                 if captureSessionIDs[requestID] == recordingSessionCounter { recordingPhotoErrors += 1 }
             }
-            print("[CaptureController] No pixel buffer on RAW photo")
+            print("[CaptureController] Missing pixel buffer or unexpected processed photo")
             return
         }
 
@@ -2045,7 +2498,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
             cfa = override
         } else if let cached = cachedCFAPattern {
             cfa = cached
-        } else if let metaCFA = extractCFAPattern(from: metadata) {
+        } else if let metaCFA = extractCFAPattern(from: metadata, dngMetadata: dngMetadata) {
             cfa = metaCFA
             cachedCFAPattern = metaCFA
         } else if let fromFourCC = (AVCapturePhotoOutput.isBayerRAWPixelFormat(bufferFormat) ? Self.cfaPatternOptional(forBayerFormat: bufferFormat) : nil) {
@@ -2066,7 +2519,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         if let cb = cachedBlackLevel, let cw = cachedWhiteLevel, let ci = cachedISO, abs(ci - currentISO) < 1.0 {
             levels = (cb, cw)
         } else {
-            levels = extractBlackWhiteLevels(from: metadata, pixelFormat: bufferFormat)
+            levels = extractBlackWhiteLevels(from: metadata, dngMetadata: dngMetadata, pixelFormat: bufferFormat)
             cachedBlackLevel = levels.0
             cachedWhiteLevel = levels.1
             cachedISO = currentISO
@@ -2117,23 +2570,25 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
 
         let metadataMilliseconds = (CACurrentMediaTime() - metadataStart) * 1000
         let shotSessionID: UInt64 = captureLock.withLock {
-            let id = captureSessionIDs.removeValue(forKey: requestID) ?? 0
+            // Keep the recording association until didFinishCaptureFor,
+            // which may still report a finalization error after RAW delivery.
+            let id = captureSessionIDs[requestID] ?? 0
             if id > 0 && id == recordingSessionCounter {
                 recordingRawFrames += 1
                 recordingLastExposureSeconds = exposureDuration
                 recordingCopyMilliseconds += copyMilliseconds
                 recordingMaxCopyMilliseconds = max(recordingMaxCopyMilliseconds, copyMilliseconds)
                 recordingMetadataMilliseconds += metadataMilliseconds
-                if lastRecordingExposure.isNumeric, photo.timestamp.isNumeric,
-                   CMTimeSubtract(photo.timestamp, lastRecordingExposure).seconds > 1.5 * minFrameInterval {
+                if lastRecordingExposure.isNumeric, photoTime.isNumeric,
+                   CMTimeSubtract(photoTime, lastRecordingExposure).seconds > 1.5 * minFrameInterval {
                     recordingExposureGaps += 1
                 }
-                if photo.timestamp.isNumeric {
-                    if !firstRecordingExposure.isNumeric || CMTimeCompare(photo.timestamp, firstRecordingExposure) < 0 {
-                        firstRecordingExposure = photo.timestamp
+                if photoTime.isNumeric {
+                    if !firstRecordingExposure.isNumeric || CMTimeCompare(photoTime, firstRecordingExposure) < 0 {
+                        firstRecordingExposure = photoTime
                     }
-                    if !lastRecordingExposure.isNumeric || CMTimeCompare(photo.timestamp, lastRecordingExposure) > 0 {
-                        lastRecordingExposure = photo.timestamp
+                    if !lastRecordingExposure.isNumeric || CMTimeCompare(photoTime, lastRecordingExposure) > 0 {
+                        lastRecordingExposure = photoTime
                     }
                 }
             }
@@ -2156,7 +2611,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
             colorMatrix: colorMatrices.bt2020 ?? cachedColorMatrices?.bt2020,
             sgamutMatrix: colorMatrices.sgamut ?? cachedColorMatrices?.sgamut,
             appleWideGamutMatrix: colorMatrices.appleWideGamut ?? cachedColorMatrices?.appleWideGamut,
-            timestamp: photo.timestamp,
+            timestamp: photoTime,
             recordingSessionID: shotSessionID,
             lensID: lensID,
             kelvin: smoothedKelvin,
@@ -2329,7 +2784,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         return AVCaptureDevice.WhiteBalanceGains(redGain: r, greenGain: g, blueGain: b)
     }
 
-    private func extractBlackWhiteLevels(from metadata: [String: Any], pixelFormat: OSType) -> (Float, Float) {
+    private func extractBlackWhiteLevels(from metadata: [String: Any], dngMetadata: [String: Any]?, pixelFormat: OSType) -> (Float, Float) {
         let fullScale: Float = 65535.0
         var blackRaw: Float = 0
         
@@ -2343,7 +2798,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
             // But realistically, if DNG metadata exists, it overrides this anyway.
         }
 
-        if let dng = metadata["{DNG}"] as? [String: Any] {
+        if let dng = dngMetadata {
             if let bl = Self.floatFromMetadata(dng["BlackLevel"]) {
                 blackRaw = bl
             } else if let bls = dng["BlackLevel"] as? [Any], let first = Self.floatFromAny(bls.first) {
@@ -2399,9 +2854,9 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         }
     }
 
-    private func extractCFAPattern(from metadata: [String: Any]) -> Int32? {
+    private func extractCFAPattern(from metadata: [String: Any], dngMetadata: [String: Any]?) -> Int32? {
         let cfaArray: [Int]? = {
-            if let dng = metadata["{DNG}"] as? [String: Any] { return Self.intArray(from: dng["CFAPattern"]) }
+            if let dng = dngMetadata { return Self.intArray(from: dng["CFAPattern"]) }
             if let tiff = metadata["{TIFF}"] as? [String: Any] { return Self.intArray(from: tiff["CFAPattern"]) }
             if let exif = metadata["{Exif}"] as? [String: Any] { return Self.intArray(from: exif["CFAPattern"]) }
             return nil
@@ -2434,6 +2889,18 @@ extension CaptureController: AVCaptureAudioDataOutputSampleBufferDelegate {
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        guard CMSampleBufferDataIsReady(sampleBuffer),
+              CMSampleBufferGetNumSamples(sampleBuffer) > 0,
+              let format = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+              asbd.mFormatID == kAudioFormatLinearPCM else { return }
+        let accepted = captureLock.withLock {
+            guard audioInputAttached, audioDeliveryEnabled else { return false }
+            latestAudioFormat = format
+            latestAudioFormatHostTime = CACurrentMediaTime()
+            return true
+        }
+        guard accepted else { return }
         onAudioSample?(sampleBuffer)
     }
 }

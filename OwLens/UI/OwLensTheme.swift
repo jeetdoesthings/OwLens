@@ -90,18 +90,21 @@ enum OwLensTheme {
 
 enum Haptics {
     static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
+        guard UserDefaults.standard.object(forKey: "OwLens.HapticsEnabled") as? Bool != false else { return }
         let generator = UIImpactFeedbackGenerator(style: style)
         generator.prepare()
         generator.impactOccurred()
     }
 
     static func selection() {
+        guard UserDefaults.standard.object(forKey: "OwLens.HapticsEnabled") as? Bool != false else { return }
         let generator = UISelectionFeedbackGenerator()
         generator.prepare()
         generator.selectionChanged()
     }
 
     static func notification(_ type: UINotificationFeedbackGenerator.FeedbackType) {
+        guard UserDefaults.standard.object(forKey: "OwLens.HapticsEnabled") as? Bool != false else { return }
         let generator = UINotificationFeedbackGenerator()
         generator.prepare()
         generator.notificationOccurred(type)
@@ -148,6 +151,7 @@ struct GlassPanelModifier: ViewModifier {
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(border, lineWidth: 0.5)
+                    .allowsHitTesting(false)
             )
         }
     }
@@ -191,6 +195,7 @@ struct GlassPillModifier: ViewModifier {
             .overlay(
                 Capsule(style: .continuous)
                     .strokeBorder(customBorder ?? (isSelected ? Color.clear : OwLensTheme.glassBorder), lineWidth: 0.5)
+                    .allowsHitTesting(false)
             )
         }
     }

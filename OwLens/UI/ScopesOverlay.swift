@@ -1,26 +1,31 @@
 import SwiftUI
 
-struct ScopesOverlay: View {
+struct ScopesOverlay: View, Equatable {
     let data: ScopeData
+    var mode: String = "Both"
 
     var body: some View {
         VStack(spacing: 4) {
             // RGB Histogram Block
-            scopeBlock(
-                title: "HISTOGRAM",
-                headerAccessory: AnyView(histogramBadge)
-            ) {
-                histogramCanvas
-                    .frame(height: 26)
+            if mode != "Waveform" {
+                scopeBlock(
+                    title: "HISTOGRAM",
+                    headerAccessory: histogramBadge
+                ) {
+                    histogramCanvas
+                        .frame(height: 26)
+                }
             }
 
             // Luma Waveform Block with IRE Scale
-            scopeBlock(
-                title: "WAVEFORM",
-                headerAccessory: AnyView(waveformBadge)
-            ) {
-                waveformCanvas
-                    .frame(height: 38)
+            if mode != "Histogram" {
+                scopeBlock(
+                    title: "WAVEFORM",
+                    headerAccessory: waveformBadge
+                ) {
+                    waveformCanvas
+                        .frame(height: 38)
+                }
             }
         }
         .frame(width: 104)
@@ -57,9 +62,9 @@ struct ScopesOverlay: View {
 
     // MARK: - Scope Block Container
 
-    private func scopeBlock<Content: View>(
+    private func scopeBlock<Accessory: View, Content: View>(
         title: String,
-        headerAccessory: AnyView? = nil,
+        headerAccessory: Accessory,
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -71,9 +76,7 @@ struct ScopesOverlay: View {
 
                 Spacer(minLength: 0)
 
-                if let accessory = headerAccessory {
-                    accessory
-                }
+                headerAccessory
             }
 
             content()

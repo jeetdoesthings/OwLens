@@ -6,25 +6,56 @@ struct GridLevelOverlay: View {
     var showLevel: Bool
     /// Active recording format aspect (width/height), e.g. 4/3 open gate, 16/9.
     var videoAspect: CGFloat
-    @ObservedObject var levelMonitor: LevelMonitor
+    let levelMonitor: LevelMonitor
+    var gridStyle: String = "Thirds"
+    var frameGuide: String = "Off"
 
     var body: some View {
         GeometryReader { geo in
             let frame = videoFrame(in: geo.size, aspect: videoAspect)
             ZStack {
+                if let guideAspect = guideAspectRatio {
+                    guide(in: frame, aspect: guideAspect)
+                        .frame(width: frame.width, height: frame.height)
+                        .position(x: frame.midX, y: frame.midY)
+                }
                 if showGrid {
                     grid(in: frame)
                         .frame(width: frame.width, height: frame.height)
                         .position(x: frame.midX, y: frame.midY)
                 }
                 if showLevel {
-                    level(in: frame)
+                    HorizonLevelView(frame: frame, levelMonitor: levelMonitor)
                         .frame(width: frame.width, height: frame.height)
                         .position(x: frame.midX, y: frame.midY)
                 }
             }
         }
         .allowsHitTesting(false)
+    }
+
+    private var guideAspectRatio: CGFloat? {
+        switch frameGuide {
+        case "9:16": return 9.0 / 16.0
+        case "1:1": return 1
+        case "2.39:1": return 2.39
+        case "16:9": return 16.0 / 9.0
+        default: return nil
+        }
+    }
+
+    private func guide(in frame: CGRect, aspect: CGFloat) -> some View {
+        let bounds = CGRect(origin: .zero, size: frame.size)
+        let crop = videoFrame(in: frame.size, aspect: aspect)
+        return ZStack(alignment: .topLeading) {
+            Path { path in
+                path.addRect(bounds)
+                path.addRect(crop)
+            }
+            .fill(Color.black.opacity(0.45), style: FillStyle(eoFill: true))
+            Path { $0.addRect(crop) }
+                .stroke(Color.white.opacity(0.65), lineWidth: 0.75)
+        }
     }
 
     /// Aspect-fit math matching viewfinder framing.
@@ -49,21 +80,23 @@ struct GridLevelOverlay: View {
 
         return ZStack {
             // Rule of thirds lines
-            Path { path in
-                // Vertical lines
-                path.move(to: CGPoint(x: w / 3, y: 0))
-                path.addLine(to: CGPoint(x: w / 3, y: h))
-                path.move(to: CGPoint(x: 2 * w / 3, y: 0))
-                path.addLine(to: CGPoint(x: 2 * w / 3, y: h))
+            if gridStyle != "Center" {
+                Path { path in
+                    // Vertical lines
+                    path.move(to: CGPoint(x: w / 3, y: 0))
+                    path.addLine(to: CGPoint(x: w / 3, y: h))
+                    path.move(to: CGPoint(x: 2 * w / 3, y: 0))
+                    path.addLine(to: CGPoint(x: 2 * w / 3, y: h))
 
-                // Horizontal lines
-                path.move(to: CGPoint(x: 0, y: h / 3))
-                path.addLine(to: CGPoint(x: w, y: h / 3))
-                path.move(to: CGPoint(x: 0, y: 2 * h / 3))
-                path.addLine(to: CGPoint(x: w, y: 2 * h / 3))
+                    // Horizontal lines
+                    path.move(to: CGPoint(x: 0, y: h / 3))
+                    path.addLine(to: CGPoint(x: w, y: h / 3))
+                    path.move(to: CGPoint(x: 0, y: 2 * h / 3))
+                    path.addLine(to: CGPoint(x: w, y: 2 * h / 3))
+                }
+                .stroke(Color.white.opacity(0.30), lineWidth: 0.5)
+                .shadow(color: Color.black.opacity(0.6), radius: 0.5, x: 0, y: 0.5)
             }
-            .stroke(Color.white.opacity(0.30), lineWidth: 0.5)
-            .shadow(color: Color.black.opacity(0.6), radius: 0.5, x: 0, y: 0.5)
 
             // Center target crosshair
             Path { path in
@@ -77,7 +110,14 @@ struct GridLevelOverlay: View {
         }
     }
 
-    private func level(in frame: CGRect) -> some View {
+}
+
+/// Only the moving horizon observes motion; the grid and crop guides stay static.
+private struct HorizonLevelView: View {
+    let frame: CGRect
+    @ObservedObject var levelMonitor: LevelMonitor
+
+    var body: some View {
         let tilt = -levelMonitor.tiltDegrees
         let isLevel = levelMonitor.isLevel
         let clamped = max(-45, min(45, tilt))

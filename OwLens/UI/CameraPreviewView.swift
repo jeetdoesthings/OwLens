@@ -27,18 +27,31 @@ final class PreviewFeed: @unchecked Sendable {
             self.coordinator = coordinator
             return self.currentFrame
         }
-        if let frame {
-            coordinator.currentFrame = frame
-            view.setNeedsDisplay()
-        }
+        coordinator.currentFrame = frame
+        coordinator.invalidateDraw()
+        view.setNeedsDisplay()
     }
 
-    func unregister() {
+    // Old representables can dismantle after a new view has registered.
+    func unregister(view: MTKView) {
         lock.withLock {
+            guard self.targetView === view else { return }
             self.targetView = nil
             self.coordinator = nil
             self.isRenderScheduled = false
         }
+    }
+
+    /// Called on the main thread before a graph/lens restart. A new capture
+    /// clock must not be compared against a previous graph's timestamp.
+    func reset() {
+        let (view, coord) = lock.withLock {
+            currentFrame = nil
+            return (targetView, coordinator)
+        }
+        coord?.currentFrame = nil
+        coord?.invalidateDraw()
+        view?.setNeedsDisplay()
     }
 
     @discardableResult
@@ -84,6 +97,11 @@ struct CameraPreviewView: UIViewRepresentable {
     var showDisplayLUT: Bool = false
     var overlayOnly: Bool = false
     var targetFPS: Double = 24.0
+    var falseColor: Bool = false
+    var zebraThreshold: Int = 100
+    var peakingColor: String = "Green"
+    var peakingSensitivity: String = "Medium"
+    var focusMagnification: Bool = false
 
     func makeUIView(context: Context) -> MTKView {
         let mtkView = MTKView(frame: .zero, device: metalPipeline.device)
@@ -116,29 +134,44 @@ struct CameraPreviewView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: MTKView, coordinator: Coordinator) {
-        coordinator.previewFeed?.unregister()
+        coordinator.previewFeed?.unregister(view: uiView)
     }
  
     func updateUIView(_ uiView: MTKView, context: Context) {
         if context.coordinator.previewFeed !== previewFeed {
-            context.coordinator.previewFeed?.unregister()
+            context.coordinator.previewFeed?.unregister(view: uiView)
             context.coordinator.previewFeed = previewFeed
             previewFeed.register(view: uiView, coordinator: context.coordinator)
         }
-        context.coordinator.showClipping = showClipping
-        context.coordinator.showFocusPeaking = showFocusPeaking
-        context.coordinator.showDisplayLUT = showDisplayLUT
-        context.coordinator.targetFPS = targetFPS
-        context.coordinator.isAppActive = UIApplication.shared.applicationState == .active
-        if context.coordinator.overlayOnly != overlayOnly {
-            context.coordinator.overlayOnly = overlayOnly
+        let coordinator = context.coordinator
+        let settings = RenderSettings(
+            showClipping: showClipping,
+            showFocusPeaking: showFocusPeaking,
+            showDisplayLUT: showDisplayLUT,
+            overlayOnly: overlayOnly,
+            falseColor: falseColor,
+            zebraThreshold: Float(max(0, min(100, zebraThreshold))) / 100,
+            peakingColor: ["Red": 1, "White": 2, "Yellow": 3][peakingColor] ?? 0,
+            peakingSensitivity: ["Low": 0, "High": 2][peakingSensitivity] ?? 1,
+            magnification: focusMagnification ? 2 : 1
+        )
+        let active = UIApplication.shared.applicationState == .active
+        let needsRedraw = coordinator.settings != settings || coordinator.isAppActive != active
+        if coordinator.settings.overlayOnly != overlayOnly {
             uiView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: overlayOnly ? 0 : 1)
             uiView.backgroundColor = overlayOnly ? .clear : .black
             uiView.isOpaque = !overlayOnly
             uiView.layer.isOpaque = !overlayOnly
             (uiView.layer as? CAMetalLayer)?.isOpaque = !overlayOnly
         }
-        uiView.setNeedsDisplay()
+        coordinator.settings = settings
+        coordinator.isAppActive = active
+        // SwiftUI also updates this representable for unrelated HUD telemetry.
+        // Those updates must not redraw the last camera frame.
+        if needsRedraw {
+            coordinator.invalidateDraw()
+            if active { uiView.setNeedsDisplay() }
+        }
     }
  
     func makeCoordinator() -> Coordinator {
@@ -147,6 +180,27 @@ struct CameraPreviewView: UIViewRepresentable {
         return coord
     }
  
+    struct RenderSettings: Equatable {
+        var showClipping = false
+        var showFocusPeaking = false
+        var showDisplayLUT = false
+        var overlayOnly = false
+        var falseColor = false
+        var zebraThreshold: Float = 1
+        var peakingColor: Int32 = 0
+        var peakingSensitivity: Int32 = 1
+        var magnification: Float = 1
+    }
+
+    // Only a new frame, actual monitoring settings, drawable resize or
+    // orientation change can invalidate a completed draw.
+    struct DrawSignature: Equatable {
+        let frameRevision: UInt64
+        let settings: RenderSettings
+        let drawableSize: CGSize
+        let interfaceFlipped: Bool
+    }
+
     struct DisplayUniforms {
         var destOffset: SIMD2<Int32>
         var destSize: SIMD2<Int32>
@@ -156,21 +210,31 @@ struct CameraPreviewView: UIViewRepresentable {
         var showDisplayLUT: Int32
         var curveType: Int32
         var flip180: Int32
+        var zebraThreshold: Float = 1
+        var peakingColor: Int32 = 0
+        var peakingSensitivity: Int32 = 1
+        var falseColor: Int32 = 0
+        var magnification: Float = 1
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
         let metalPipeline: MetalPipeline
         weak var previewFeed: PreviewFeed?
-        var currentFrame: PreviewFeed.Frame?
-        var showClipping: Bool = false
-        var showFocusPeaking: Bool = false
-        var showDisplayLUT: Bool = false
-        var overlayOnly: Bool = false
-        var targetFPS: Double = 24.0
-        /// Cached app state — updated from MainActor via updateUIView, read on render thread.
-        var isAppActive: Bool = true
-        /// No redundant-draw guard needed: the display link runs at 24 fps and frames
-        /// arrive at ~24 fps. The ~6 extra fullscreen blits per second are negligible.
+        var currentFrame: PreviewFeed.Frame? {
+            didSet {
+                if oldValue?.log !== currentFrame?.log ||
+                    oldValue?.flipped180 != currentFrame?.flipped180 {
+                    frameRevision &+= 1
+                }
+            }
+        }
+        private var frameRevision: UInt64 = 0
+        private var lastDraw: DrawSignature?
+        var settings = RenderSettings()
+        var isAppActive = true
+
+        func invalidateDraw() { lastDraw = nil }
+
         private let renderCommandQueue: MTLCommandQueue?
         private let renderPipeline: MTLRenderPipelineState?
  
@@ -192,25 +256,36 @@ struct CameraPreviewView: UIViewRepresentable {
         }
  
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-            // Handled dynamically in draw()
+            invalidateDraw()
+            view.setNeedsDisplay()
         }
  
         func draw(in view: MTKView) {
-            // Skip Metal when app not active (avoids IOGPU background permission error)
-            // isAppActive is set on MainActor via updateUIView, read safely here on render thread
-            guard isAppActive else { return }
+            // Skip duplicate submissions BEFORE acquiring a drawable or
+            // allocating a command buffer. Keep lifecycle/resize invalidation.
+            guard isAppActive, UIApplication.shared.applicationState == .active else { return }
+            let size = view.drawableSize
+            guard size.width > 0, size.height > 0 else { return }
+            let interfaceFlipped = view.window?.windowScene?.effectiveGeometry.interfaceOrientation == .landscapeLeft
+            let transparentOnly = settings.overlayOnly && !settings.showClipping && !settings.showFocusPeaking && !settings.falseColor && settings.magnification == 1
+            // A transparent clear has no frame-dependent pixels. Keep the same
+            // signature as frames arrive, while retaining resize/settings invalidation.
+            let signature = DrawSignature(frameRevision: transparentOnly ? 0 : frameRevision, settings: settings,
+                                          drawableSize: size, interfaceFlipped: interfaceFlipped)
+            guard signature != lastDraw else { return }
 
-            // When overlayOnly is true (hardware Rec.709 preview is active) and no overlays are requested,
-            // skip all texture sampling and fragment shader passes entirely to free 100% GPU bandwidth.
-            if overlayOnly && !showClipping && !showFocusPeaking {
+            // When settings.overlayOnly is true (hardware Rec.709 preview is active) and no overlays are requested,
+            // skip sampling and clear only when the visible result changes.
+            if transparentOnly {
                 if let drawable = view.currentDrawable,
                    let commandBuffer = renderCommandQueue?.makeCommandBuffer() {
                     if let renderPassDescriptor = view.currentRenderPassDescriptor,
                        let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
                         renderEncoder.endEncoding()
+                        commandBuffer.present(drawable)
+                        commandBuffer.commit()
+                        lastDraw = signature
                     }
-                    commandBuffer.present(drawable)
-                    commandBuffer.commit()
                 }
                 return
             }
@@ -228,9 +303,10 @@ struct CameraPreviewView: UIViewRepresentable {
                 if let renderPassDescriptor = view.currentRenderPassDescriptor,
                    let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
                     renderEncoder.endEncoding()
+                    commandBuffer.present(drawable)
+                    commandBuffer.commit()
+                    lastDraw = signature
                 }
-                commandBuffer.present(drawable)
-                commandBuffer.commit()
                 return
             }
             let texture = frame.log.texture
@@ -243,9 +319,10 @@ struct CameraPreviewView: UIViewRepresentable {
                 if let renderPassDescriptor = view.currentRenderPassDescriptor,
                    let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
                     renderEncoder.endEncoding()
+                    commandBuffer.present(drawable)
+                    commandBuffer.commit()
+                    lastDraw = signature
                 }
-                commandBuffer.present(drawable)
-                commandBuffer.commit()
                 return
             }
  
@@ -273,24 +350,26 @@ struct CameraPreviewView: UIViewRepresentable {
                 // so loadAction = .dontCare avoids an unnecessary tile clear pass.
                 renderPassDescriptor.colorAttachments[0].loadAction = .dontCare
                 guard let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
-                    commandBuffer.present(drawable)
-                    commandBuffer.commit()
                     return
                 }
                 
                 renderEncoder.setRenderPipelineState(renderPipeline)
                 renderEncoder.setFragmentTexture(texture, index: 0)
                 
-                let interfaceFlipped = view.window?.windowScene?.effectiveGeometry.interfaceOrientation == .landscapeLeft
                 var uniforms = DisplayUniforms(
                     destOffset: SIMD2<Int32>(Int32(originX), Int32(originY)),
                     destSize: SIMD2<Int32>(Int32(fitW), Int32(fitH)),
-                    showClipping: showClipping ? 1 : 0,
-                    showFocusPeaking: showFocusPeaking ? 1 : 0,
-                    overlayOnly: overlayOnly ? 1 : 0,
-                    showDisplayLUT: showDisplayLUT ? 1 : 0,
+                    showClipping: settings.showClipping ? 1 : 0,
+                    showFocusPeaking: settings.showFocusPeaking ? 1 : 0,
+                    overlayOnly: settings.overlayOnly && !settings.falseColor && settings.magnification == 1 ? 1 : 0,
+                    showDisplayLUT: settings.showDisplayLUT ? 1 : 0,
                     curveType: Int32(frame.log.curve.rawValue),
-                    flip180: interfaceFlipped != frame.flipped180 ? 1 : 0
+                    flip180: interfaceFlipped != frame.flipped180 ? 1 : 0,
+                    zebraThreshold: settings.zebraThreshold,
+                    peakingColor: settings.peakingColor,
+                    peakingSensitivity: settings.peakingSensitivity,
+                    falseColor: settings.falseColor ? 1 : 0,
+                    magnification: settings.magnification
                 )
                 renderEncoder.setFragmentBytes(&uniforms, length: MemoryLayout<DisplayUniforms>.stride, index: 0)
                 
@@ -298,10 +377,10 @@ struct CameraPreviewView: UIViewRepresentable {
                 renderEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 renderEncoder.endEncoding()
                 commandBuffer.addCompletedHandler { [log = frame.log] _ in withExtendedLifetime(log) {} }
+                commandBuffer.present(drawable)
+                commandBuffer.commit()
+                lastDraw = signature
             }
- 
-            commandBuffer.present(drawable)
-            commandBuffer.commit()
         }
     }
 }

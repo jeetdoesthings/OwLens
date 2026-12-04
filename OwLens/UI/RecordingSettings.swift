@@ -2,6 +2,18 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 
+/// The screen remains visible. Never raise brightness when enabling dimming,
+/// and don't overwrite a manual/system brightness change on restoration.
+enum CameraScreenDimming {
+    static let brightnessCap: CGFloat = 0.15
+    static func dimmedBrightness(from current: CGFloat) -> CGFloat {
+        min(current, brightnessCap)
+    }
+    static func shouldRestore(current: CGFloat, applied: CGFloat) -> Bool {
+        abs(current - applied) <= 0.005
+    }
+}
+
 /// Capture / encode frame rate — locked to cinema 24 fps for the RAW pipeline.
 enum CaptureFrameRate: Double, CaseIterable, Identifiable {
     case fps24 = 24
@@ -100,6 +112,23 @@ struct AudioSourceOption: Identifiable, Hashable {
     static let none = AudioSourceOption(id: "none", name: "Off", portUID: nil)
 }
 
+/// User intent is independent of temporary route discovery or attachment failure.
+struct AudioInputPreference: Equatable {
+    var preferredUID: String? = nil
+    var muted = false
+
+    func resolve(sources: [AudioSourceOption], activeUID: String?) -> AudioSourceOption? {
+        if muted { return .none as AudioSourceOption }
+        let available = sources.filter { $0.portUID != nil }
+        if let preferredUID, let match = available.first(where: { $0.portUID == preferredUID }) {
+            return match
+        }
+        if preferredUID == nil, let activeUID,
+           let active = available.first(where: { $0.portUID == activeUID }) { return active }
+        return available.first(where: { $0.name == "Built-in Mic" }) ?? available.first
+    }
+}
+
 /// Back-camera lens discovered on this device (dynamic per iPhone model).
 struct LensOption: Identifiable, Hashable {
     let id: String
@@ -144,9 +173,10 @@ enum StorageEstimator {
         fps: CaptureFrameRate,
         codec: VideoCodecOption,
         bitratePreset: BitratePreset,
-        includeAudio: Bool
+        includeAudio: Bool,
+        audioBitsPerSecond: Double = 256_000
     ) -> Double {
-        let audioBps: Double = includeAudio ? 256_000.0 : 0.0
+        let audioBps = includeAudio ? max(0, audioBitsPerSecond) : 0
         let videoBps: Double
         switch codec {
         case .hevc:
@@ -198,5 +228,99 @@ enum StorageEstimator {
         } else {
             return String(format: "%02d:%02d", mins, secs)
         }
+    }
+}
+
+// MARK: - Persistent preferences and camera configurations
+
+struct CameraPreferences: Codable, Equatable {
+    static let storageKey = "OwLens.Preferences.v1"
+    var rememberSettings = true
+    // The format is a camera control, not an independent always-on preference.
+    // Build 45 stored it here; preserve that selection when memory is enabled.
+    var audioCodec = "aac"
+
+    var savedValue: Self {
+        var value = self
+        if !value.rememberSettings || !["aac", "pcm"].contains(value.audioCodec) {
+            value.audioCodec = "aac"
+        }
+        return value
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(savedValue) {
+            defaults.set(data, forKey: Self.storageKey)
+        }
+        if !rememberSettings {
+            defaults.removeObject(forKey: CameraConfiguration.storageKey)
+            defaults.removeObject(forKey: "OwLens.DenoiseStrength")
+        }
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> CameraPreferences {
+        // Codable ignores the retired Build 45 fields.
+        guard let data = defaults.data(forKey: storageKey),
+              let value = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        return value.savedValue
+    }
+}
+
+struct CameraConfiguration: Codable, Equatable {
+    static let storageKey = "OwLens.LastConfiguration.v1"
+    var curve = LogCurveType.sLog3Cine.rawValue
+    var format = RecordingFormat.openGate.rawValue
+    var codec = VideoCodecOption.hevc.rawValue
+    var bitrate = BitratePreset.mbps100.rawValue
+    var lensID: String? = nil
+    var zoom: Double = 1
+    var iso: Float = 100
+    var shutter: Float = 180
+    var kelvin: Float = 5600
+    var tint: Float = 0
+    var autoWB = false
+    var autoFocus = true
+    var manualFocus: Float = 0.5
+    var denoise: Float = 1
+    var metering = MeteringMode.matrix.rawValue
+    var grid = false
+    var level = false
+    var zebras = false
+    var peaking = false
+    var scopes = true
+    var displayAssist = false
+    var micID: String? = nil
+    var micMuted = false
+    // Old snapshots could persist Off due to transient route discovery failures.
+    // Only an explicit mute recorded by the new UI is trusted as intentional.
+    var micMuteConfirmed: Bool? = nil
+
+    var audioInputPreference: AudioInputPreference {
+        AudioInputPreference(preferredUID: micID, muted: micMuted && micMuteConfirmed == true)
+    }
+    var destination = VideoSaveDestination.photos.rawValue
+    var audioCodec = "aac"
+
+    mutating func validate() {
+        if !LogCurveType.uiCases.contains(where: { $0.rawValue == curve }) { curve = LogCurveType.sLog3Cine.rawValue }
+        if RecordingFormat(rawValue: format) == nil { format = RecordingFormat.openGate.rawValue }
+        if VideoCodecOption(rawValue: codec) == nil || format == RecordingFormat.openGate.rawValue { codec = VideoCodecOption.hevc.rawValue }
+        if BitratePreset(rawValue: bitrate) == nil { bitrate = BitratePreset.mbps100.rawValue }
+        if VideoSaveDestination(rawValue: destination) == nil { destination = VideoSaveDestination.photos.rawValue }
+        if MeteringMode(rawValue: metering) == nil { metering = MeteringMode.matrix.rawValue }
+        if !["aac", "pcm"].contains(audioCodec) { audioCodec = "aac" }
+        zoom = zoom.isFinite ? min(2, max(1, zoom)) : 1
+        iso = iso.isFinite ? min(100_000, max(1, iso)) : 100
+        shutter = shutter.isFinite ? min(360, max(1, shutter)) : 180
+        kelvin = kelvin.isFinite ? min(10_000, max(2000, kelvin)) : 5600
+        tint = tint.isFinite ? min(50, max(-50, tint)) : 0
+        manualFocus = manualFocus.isFinite ? min(1, max(0, manualFocus)) : 0.5
+        denoise = denoise.isFinite ? min(1, max(0, denoise)) : 1
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> CameraConfiguration? {
+        guard let data = defaults.data(forKey: storageKey), var config = try? JSONDecoder().decode(Self.self, from: data) else { return nil }
+        config.validate()
+        return config
     }
 }

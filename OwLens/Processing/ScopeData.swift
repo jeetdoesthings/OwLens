@@ -26,7 +26,7 @@ struct ScopeData: Equatable {
         histogramBins: Int = 64,
         waveformColumns: Int = 64,
         waveformRows: Int = 48,
-        curve: LogCurveType = .sLog3Approx
+        curve: LogCurveType = .sLog3Cine
     ) -> ScopeData {
         guard width > 0, height > 0, histogramBins > 0, waveformColumns > 0, waveformRows > 0,
               width <= count / 4 / height else {
@@ -103,7 +103,7 @@ struct ScopeData: Equatable {
         histogramBins: Int = 64,
         waveformColumns: Int = 64,
         waveformRows: Int = 48,
-        curve: LogCurveType = .sLog3Approx
+        curve: LogCurveType = .sLog3Cine
     ) -> ScopeData {
         pixels.withUnsafeBufferPointer { ptr in
             guard let base = ptr.baseAddress else { return .empty }
@@ -136,7 +136,7 @@ final class ScopeMonitor: ObservableObject {
     @Published private(set) var scopeData: ScopeData = .empty
 
     func update(_ data: ScopeData) {
-        scopeData = data
+        if scopeData != data { scopeData = data }
     }
 
     func reset() {
