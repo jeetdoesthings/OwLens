@@ -2269,7 +2269,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     /// Deep-copy Bayer plane into a pooled buffer so AVCapture can recycle its internal buffer and start the next RAW.
     /// Reuses pooled IOSurfaces; neither path publishes the destination until the copy completes.
     #if DEBUG
-    private static let benchmarkCPUCopy = ProcessInfo.processInfo.arguments.contains("-OwLensCPUCopy")
+    private static let benchmarkCPUCopy = ProcessInfo.processInfo.arguments.contains("-OwLensCPUCopy") || ProcessInfo.processInfo.arguments.contains("-OwLensCombinedExperiment")
     #endif
     private func copyBayerPixelBuffer(_ src: CVPixelBuffer, method: inout String) -> CVPixelBuffer? {
         let width = CVPixelBufferGetWidth(src)

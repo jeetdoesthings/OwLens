@@ -2600,6 +2600,9 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
                 captureController.activeDevice?.deviceType == .builtInUltraWideCamera
             // Texture pools belong to the same serial queue that submits GPU work.
             configurePipeline {
+                #if DEBUG
+                $0.resetLivePackingCounts()
+                #endif
                 $0.use422Encoding = (writerCodec == .proRes422 || writerCodec == .proRes422HQ)
                 $0.prewarm(width: width, height: height, curveType: curve, preferBinnedRAW: preferBinnedRAW)
             }
@@ -2715,12 +2718,16 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         let gpuStats = processLock.withLock {
             activeRecordingSessionID = 0
             let mean = gpuMilliseconds / Double(max(1, gpuFrameCount))
-            return [
+            var stats = [
                 "gpuFrames": String(gpuFrameCount), "gpuFailures": String(gpuFrameFailures),
                 "gpuMsMean": String(mean), "gpuMsMax": String(gpuMaxMilliseconds),
                 "writerQueueDrops": String(writerQueueDrops),
                 "audioQueueOverflows": String(audioQueueOverflows)
             ]
+            #if DEBUG
+            stats["packingMethods"] = metalPipeline?.livePackingSummary ?? ""
+            #endif
+            return stats
         }
         let count = Int(frameIndex)
         let rawDrops = frameBuffer.droppedCount(forRecordingSessionID: recordingID)

@@ -163,6 +163,16 @@ final class MetalPipeline: @unchecked Sendable {
     // Production capture always uses the verified two-pass path.
     private let fusedLogPackingPipeline: MTLComputePipelineState?
     var benchmarkEnableFusedLogPacking = ProcessInfo.processInfo.arguments.contains("-OwLensFusedLogPacking")
+    private let combinedExperiment = ProcessInfo.processInfo.arguments.contains("-OwLensCombinedExperiment")
+    private let livePackingCounts = OSAllocatedUnfairLock(initialState: [String: Int]())
+    func resetLivePackingCounts() { livePackingCounts.withLock { $0.removeAll(keepingCapacity: true) } }
+    var livePackingSummary: String { livePackingCounts.withLock { counts in counts.keys.sorted().map { "\($0)=\(counts[$0, default: 0])" }.joined(separator: ",") } }
+    static func selectiveFusionEligible(machine: String, sceneWidth: Int, sceneHeight: Int, width: Int, height: Int, crop: CropParams, curve: LogCurveType, is422: Bool) -> Bool {
+        guard machine == "iPhone13,3", !is422, curve != .linear,
+              sceneWidth == width, sceneHeight == height,
+              (width == 2016 && height == 1512 && crop.rawBinScale == 2 || width == 4032 && height == 3024 && crop.rawBinScale == 1) else { return false }
+        return crop.scaleX == 1 && crop.scaleY == 1 && crop.startX == 0.5 && crop.startY == 0.5
+    }
     private let fusedPackingDisabledAfterError = OSAllocatedUnfairLock(initialState: false)
     var benchmarkHasFusedLogPacking: Bool { fusedLogPackingPipeline != nil }
     private(set) var benchmarkUsedFusedLogPacking = false
@@ -840,7 +850,7 @@ final class MetalPipeline: @unchecked Sendable {
         crop: CropParams, curve: LogCurveType, cb: MTLCommandBuffer
     ) -> (CVPixelBuffer, [Any])? {
         let width = log.width, height = log.height
-        guard benchmarkEnableFusedLogPacking,
+        guard benchmarkEnableFusedLogPacking || (combinedExperiment && Self.selectiveFusionEligible(machine: DeviceCapabilities.hardwareMachineIdentifier(), sceneWidth: scene.width, sceneHeight: scene.height, width: width, height: height, crop: crop, curve: curve, is422: use422Encoding)),
               !fusedPackingDisabledAfterError.withLock({ $0 }),
               !use422Encoding, curve != .linear,
               width > 0, height > 0, width % 2 == 0, height % 2 == 0,
@@ -1133,6 +1143,10 @@ final class MetalPipeline: @unchecked Sendable {
             #if DEBUG
             let gpuMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000
             self?.benchmarkGPUTime.withLock { $0 = gpuMs }
+            if encodeAsBGRA {
+                let key = usedFusedPackingInFrame ? (cb.status == .completed ? "fused" : "fusedFailed") : (cb.status == .completed ? "baseline" : "baselineFailed")
+                self?.livePackingCounts.withLock { $0[key, default: 0] += 1 }
+            }
             #endif
             self?.recordFrameTime(dtMs, isRecording: encodeAsBGRA, width: encodeWidth, height: encodeHeight)
             if let error = cb.error {

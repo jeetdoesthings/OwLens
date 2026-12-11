@@ -258,7 +258,7 @@ struct RootView: View {
     @MainActor
     private func runLiveCopyTest() async {
         let args = ProcessInfo.processInfo.arguments
-        let method = args.contains("-OwLensCPUCopy") ? "cpu" : "gpu"
+        let method = args.contains("-OwLensCombinedExperiment") ? "combined" : (args.contains("-OwLensCPUCopy") ? "cpu" : "gpu")
         print("[LiveCopyTest] BEGIN method=\(method)")
         for _ in 0..<120 {
             guard !Task.isCancelled else { return }
@@ -285,10 +285,20 @@ struct RootView: View {
         }
         try? await Task.sleep(for: .seconds(3))
         guard !Task.isCancelled, !viewModel.isRecording, UIApplication.shared.applicationState == .active else { return }
+        let sustained = args.contains("-OwLensSustainedTest")
+        if sustained && ProcessInfo.processInfo.thermalState.rawValue > ProcessInfo.ThermalState.fair.rawValue {
+            print("[LiveCopyTest] ABORT thermal=\(ProcessInfo.processInfo.thermalState.rawValue)"); return
+        }
         viewModel.startRecording()
         guard viewModel.isRecording else { print("[LiveCopyTest] ABORT start failed"); return }
         print("[LiveCopyTest] RECORDING method=\(method)")
-        try? await Task.sleep(for: .seconds(10))
+        for _ in 0..<(sustained ? 60 : 10) {
+            try? await Task.sleep(for: .seconds(1))
+            if Task.isCancelled || !viewModel.isRecording { break }
+            if sustained && ProcessInfo.processInfo.thermalState.rawValue > ProcessInfo.ThermalState.fair.rawValue {
+                print("[LiveCopyTest] STOP thermal=\(ProcessInfo.processInfo.thermalState.rawValue)"); break
+            }
+        }
         if viewModel.isRecording { viewModel.stopRecording() }
         for _ in 0..<240 {
             if !viewModel.isSaving { break }
