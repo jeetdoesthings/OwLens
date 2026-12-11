@@ -657,6 +657,51 @@ final class OwLensRegressionTests: XCTestCase {
         #endif
     }
 
+    #if DEBUG
+    func testCPUCopyCandidateRejectsIncompatibleBuffersAndPreservesPadding() throws {
+        let width = 48, height = 12
+        func buffer(_ w: Int, _ h: Int, _ format: OSType, _ alignment: Int) throws -> CVPixelBuffer {
+            var result: CVPixelBuffer?
+            let attrs = [kCVPixelBufferBytesPerRowAlignmentKey: alignment] as CFDictionary
+            XCTAssertEqual(CVPixelBufferCreate(nil, w, h, format, attrs, &result), kCVReturnSuccess)
+            return try XCTUnwrap(result)
+        }
+        func access(_ pb: CVPixelBuffer, _ flags: CVPixelBufferLockFlags = [], _ body: (UnsafeMutableRawPointer, Int) throws -> Void) throws {
+            XCTAssertEqual(CVPixelBufferLockBaseAddress(pb, flags), kCVReturnSuccess)
+            defer { CVPixelBufferUnlockBaseAddress(pb, flags) }
+            try body(XCTUnwrap(CVPixelBufferGetBaseAddress(pb)), CVPixelBufferGetBytesPerRow(pb))
+        }
+        for format in [kCVPixelFormatType_14Bayer_RGGB, kCVPixelFormatType_14Bayer_GRBG, kCVPixelFormatType_14Bayer_GBRG, kCVPixelFormatType_14Bayer_BGGR] {
+            let src = try buffer(width, height, format, 64)
+            let dst = try buffer(width, height, format, 256)
+            XCTAssertNotEqual(CVPixelBufferGetBytesPerRow(src), CVPixelBufferGetBytesPerRow(dst))
+            try access(src) { base, stride in
+                memset(base, 0xA5, stride * height)
+                for y in 0..<height {
+                    let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt16.self)
+                    for x in 0..<width { row[x] = UInt16((x * 101 + y * 307) & 0x3FFF) }
+                }
+            }
+            try access(dst) { base, stride in memset(base, 0xFF, stride * height) }
+            XCTAssertTrue(CaptureController.copyBayerCPUExperiment(src, to: dst))
+            try access(src, .readOnly) { a, aStride in
+                try access(dst, .readOnly) { b, bStride in
+                    for y in 0..<height {
+                        XCTAssertEqual(memcmp(a.advanced(by: y * aStride), b.advanced(by: y * bStride), width * 2), 0)
+                        let row = b.advanced(by: y * bStride).assumingMemoryBound(to: UInt8.self)
+                        for x in width * 2..<bStride { XCTAssertEqual(row[x], 0xFF) }
+                    }
+                }
+            }
+            let wrongSize = try buffer(width + 2, height, format, 64)
+            let wrongFormat = try buffer(width, height, kCVPixelFormatType_32BGRA, 64)
+            XCTAssertFalse(CaptureController.copyBayerCPUExperiment(src, to: wrongSize))
+            XCTAssertFalse(CaptureController.copyBayerCPUExperiment(src, to: wrongFormat))
+            XCTAssertFalse(CaptureController.copyBayerCPUExperiment(wrongFormat, to: wrongFormat))
+        }
+    }
+    #endif
+
     func testFullSizeRAWCopyBenchmark() throws {
         #if targetEnvironment(simulator)
         throw XCTSkip("Requires native IOSurface Metal blit timing")
