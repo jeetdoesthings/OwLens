@@ -696,7 +696,10 @@ extension MetalPipeline {
             return false
         }
         let oldEnabled = benchmarkEnableFusedLogPacking
-        defer { benchmarkEnableFusedLogPacking = oldEnabled }
+        let oldTile = benchmarkThreadgroup, oldFusedTile = benchmarkFusedThreadgroup
+        let oldAligned = benchmarkEnableAlignedCrop
+        defer { benchmarkEnableFusedLogPacking = oldEnabled; benchmarkThreadgroup = oldTile; benchmarkFusedThreadgroup = oldFusedTile; benchmarkEnableAlignedCrop = oldAligned }
+        benchmarkThreadgroup = nil; benchmarkFusedThreadgroup = nil; benchmarkEnableAlignedCrop = false
         reference.benchmarkEnableFusedLogPacking = false
         func input(_ width: Int, _ height: Int) -> CVPixelBuffer? {
             guard let pb = makeSyntheticBayerBuffer(width: width, height: height, background: 1024),
@@ -986,6 +989,65 @@ extension MetalPipeline {
                 return (ordered[3] + ordered[4]) / 2
             }
             print("[FusedPacking] \(device.name) RAW=\(rawW)x\(rawH) curve=\(curve) \(w)x\(h) zoom=\(zoom) binned=\(bin) unfused_ms=\(medians[0]) fused_ms=\(medians[1]) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) pixels=exact")
+            // Independent tile sweep on the actual unbinned main/tele geometry.
+            // Keep the frozen reference comparison above, then require exact
+            // bytes for each candidate. Rotate order to limit clock/heat bias.
+            if rawW == 4032 && w == 2016 && !bin && zoom == 1 {
+                let tiles = [MTLSize(width: 8,height: 4,depth: 1), MTLSize(width: 16,height: 4,depth: 1), MTLSize(width: 32,height: 2,depth: 1), MTLSize(width: 16,height: 8,depth: 1), MTLSize(width: 8,height: 16,depth: 1)]
+                let variants: [(String, Bool, MTLSize?)] = [("baseline-default",false,nil),("fused-default",true,nil)] + tiles.map { ("baseline-\($0.width)x\($0.height)",false,Optional($0)) } + tiles.map { ("fused-\($0.width)x\($0.height)",true,Optional($0)) }
+                func select(_ i: Int) {
+                    let (_,fused,tile) = variants[i]
+                    benchmarkEnableFusedLogPacking = fused
+                    benchmarkThreadgroup = fused ? nil : tile
+                    benchmarkFusedThreadgroup = fused ? tile : nil
+                }
+                var valid = [Int]()
+                for i in variants.indices {
+                    select(i)
+                    guard let bytes = snapshot(self,full,w,h,binned:bin,flip:true,clipping:true,readback:true,expectFusion:variants[i].1)?.1 else { return false }
+                    if bytes == control { valid.append(i) }
+                    else { print("[TileSweep] REJECT curve=\(curve) variant=\(variants[i].0) pixel mismatch") }
+                }
+                var samples = [[Double]](repeating: [], count: variants.count)
+                for round in 0..<6 {
+                    for j in valid.indices {
+                        let i = valid[(j+round) % valid.count]
+                        select(i)
+                        guard let ms = snapshot(self,full,w,h,binned:bin,flip:true,clipping:true,readback:false,expectFusion:variants[i].1)?.0 else { return false }
+                        samples[i].append(ms)
+                    }
+                }
+                for i in valid {
+                    let v = samples[i].sorted()
+                    print("[TileSweep] curve=\(curve) variant=\(variants[i].0) median_ms=\((v[2]+v[3])/2) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) pixels=exact")
+                }
+                benchmarkThreadgroup = nil; benchmarkFusedThreadgroup = nil
+                benchmarkEnableFusedLogPacking = false
+                var alignedExact = true
+                for flip in [false,true] { for clipping in [false,true] {
+                    benchmarkEnableAlignedCrop = false
+                    guard let expected = snapshot(reference,full,w,h,binned:false,flip:flip,clipping:clipping,readback:true,expectFusion:false)?.1 else { return false }
+                    benchmarkEnableAlignedCrop = true
+                    guard let actual = snapshot(self,full,w,h,binned:false,flip:flip,clipping:clipping,readback:true,expectFusion:false)?.1 else { return false }
+                    if !benchmarkUsedAlignedCrop || expected != actual {
+                        alignedExact = false
+                        print("[AlignedCrop] REJECT curve=\(curve) flip=\(flip) clipping=\(clipping) used=\(benchmarkUsedAlignedCrop)")
+                    }
+                } }
+                if alignedExact {
+                    var alignedTimings = [[Double](),[Double]()]
+                    for round in 0..<10 { for offset in 0..<2 {
+                        let i = (round+offset)%2
+                        benchmarkEnableAlignedCrop = i == 1
+                        guard let ms = snapshot(self,full,w,h,binned:false,flip:true,clipping:true,readback:false,expectFusion:false)?.0,
+                              benchmarkUsedAlignedCrop == (i == 1) else { return false }
+                        alignedTimings[i].append(ms)
+                    } }
+                    let med = alignedTimings.map { let a = $0.sorted(); return (a[4]+a[5])/2 }
+                    print("[AlignedCrop] curve=\(curve) baseline_ms=\(med[0]) candidate_ms=\(med[1]) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) pixels=exact (4 cases)")
+                }
+                benchmarkEnableAlignedCrop = false
+            }
             trimMemory()
             reference.trimMemory()
         }

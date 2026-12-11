@@ -1200,3 +1200,31 @@ kernel void cropAndPack420Experiment(
 
     dstUV.write(float4(normCb, normCr, 0.0f, 1.0f), gid);
 }
+
+
+// Experiment: exact aligned 2:1 reduction of an unbinned scene. Keep the
+// baseline hardware bilinear sample and half-float boundary, but specialize
+// the fixed footprint. Swift admits only full-frame 2:1 geometry.
+kernel void cropAndEncodeLogAligned2xExperiment(
+    texture2d<float, access::sample> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    texture2d<float, access::read> fullRaw [[texture(2)]],
+    constant CropParams &crop [[buffer(0)]],
+    constant int &curveType [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint2 size(dst.get_width(), dst.get_height());
+    if (any(gid >= size)) return;
+    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear);
+    uint2 p = crop.flip180 ? size - 1u - gid : gid;
+    uint2 lo = p * 2u;
+    float4 result = src.sample(s, float2(lo + 1u));
+    result.a = saturate(result.a);
+    if (crop.preserveClipping != 0 && result.a > 0.0f) {
+        float a = min(min(src.read(lo).a, src.read(lo + uint2(1,0)).a),
+                      min(src.read(lo + uint2(0,1)).a, src.read(lo + uint2(1,1)).a));
+        result.a = min(result.a, saturate(a));
+    }
+    float4 linear = float4(half4(result));
+    dst.write(float4(encodeLogCurve(linear.rgb, curveType), linear.a), gid);
+}

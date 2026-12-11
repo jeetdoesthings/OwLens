@@ -186,6 +186,10 @@ final class MetalPipeline: @unchecked Sendable {
     var benchmarkHasFusedLogPacking: Bool { fusedLogPackingPipeline != nil }
     private(set) var benchmarkUsedFusedLogPacking = false
     var benchmarkThreadgroup: MTLSize?
+    var benchmarkFusedThreadgroup: MTLSize?
+    private let alignedCropPipeline: MTLComputePipelineState?
+    var benchmarkEnableAlignedCrop = false
+    private(set) var benchmarkUsedAlignedCrop = false
     var benchmarkDisableCropRegion = false
     var benchmarkDisableDefectRegion = false
     var benchmarkHasCropRegion: Bool { debayerRegionPipeline != nil }
@@ -363,6 +367,8 @@ final class MetalPipeline: @unchecked Sendable {
             self.logEncodePipeline = logEncode
             #if DEBUG
             self.fusedLogPackingPipeline = library.makeFunction(name: "cropAndPack420Experiment")
+                .flatMap { try? device.makeComputePipelineState(function: $0) }
+            self.alignedCropPipeline = library.makeFunction(name: "cropAndEncodeLogAligned2xExperiment")
                 .flatMap { try? device.makeComputePipelineState(function: $0) }
             #endif
             self.debayerFusedPipeline = debayer
@@ -888,9 +894,13 @@ final class MetalPipeline: @unchecked Sendable {
             enc.setBytes(&cType, length: MemoryLayout<Int32>.stride, index: 1)
             // Each thread handles four output pixels. Start with 64 threads
             // rather than the standard 256 to limit register pressure.
-            let tile = pipeline.maxTotalThreadsPerThreadgroup >= 64
+            var tile = pipeline.maxTotalThreadsPerThreadgroup >= 64
                 ? MTLSize(width: 8, height: 8, depth: 1)
                 : Self.computeThreadsPerGroup(for: pipeline)
+            if let candidate = benchmarkFusedThreadgroup, candidate.width > 0, candidate.height > 0,
+               candidate.depth == 1, candidate.width * candidate.height <= pipeline.maxTotalThreadsPerThreadgroup {
+                tile = candidate
+            }
             dispatch(enc, width: width / 2, height: height / 2, threadsPerGroup: tile)
             enc.endEncoding()
             Self.attachColorMetadata(to: pb, curveType: curve)
@@ -945,6 +955,7 @@ final class MetalPipeline: @unchecked Sendable {
         #if DEBUG
         benchmarkUsedDefectRegion = false
         benchmarkUsedFusedLogPacking = false
+        benchmarkUsedAlignedCrop = false
         #endif
         let fullW = CVPixelBufferGetWidth(pixelBuffer)
         let fullH = CVPixelBufferGetHeight(pixelBuffer)
@@ -1112,14 +1123,26 @@ final class MetalPipeline: @unchecked Sendable {
             guard let logEncoder = commandBuffer.makeComputeCommandEncoder() else {
                 completion(nil, nil); return
             }
-            logEncoder.setComputePipelineState(logEncodePipeline)
+            var selectedLogPipeline = logEncodePipeline
+            var selectedLogThreads = logEncodeThreads
+            #if DEBUG
+            if benchmarkEnableAlignedCrop, encodeAsBGRA, let aligned = alignedCropPipeline,
+               crop.rawBinScale == 1, crop.scaleX == 2, crop.scaleY == 2,
+               crop.startX == 1, crop.startY == 1,
+               fusedOut.width == encodeWidth * 2, fusedOut.height == encodeHeight * 2 {
+                selectedLogPipeline = aligned
+                selectedLogThreads = Self.computeThreadsPerGroup(for: aligned)
+                benchmarkUsedAlignedCrop = true
+            }
+            #endif
+            logEncoder.setComputePipelineState(selectedLogPipeline)
             logEncoder.setTexture(fusedOut, index: 0)
             logEncoder.setTexture(logFrame.texture, index: 1)
             logEncoder.setTexture(fullBayer, index: 2)
             logEncoder.setBytes(&crop, length: MemoryLayout<CropParams>.stride, index: 0)
             var cType = Int32(logFrame.curve.rawValue)
             logEncoder.setBytes(&cType, length: MemoryLayout<Int32>.stride, index: 1)
-            dispatch(logEncoder, width: encodeWidth, height: encodeHeight, threadsPerGroup: logEncodeThreads)
+            dispatch(logEncoder, width: encodeWidth, height: encodeHeight, threadsPerGroup: selectedLogThreads)
             logEncoder.endEncoding()
 
             if encodeAsBGRA {
