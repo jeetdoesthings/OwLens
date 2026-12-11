@@ -1135,10 +1135,14 @@ kernel void cropAndPack420Experiment(
     // BT.2020 NCL Y'CbCr transport for every log RGB gamut. The
     // coefficients describe packing, not the scene RGB primaries.
     constexpr float3 wY = float3(0.2627f, 0.6780f, 0.0593f);
-    float y00 = dot(p00, wY);
-    float y10 = dot(p10, wY);
-    float y01 = dot(p01, wY);
-    float y11 = dot(p11, wY);
+    // Spell out the FP32 accumulation order rather than let the larger
+    // fused kernel choose a different lowering of dot under fast math.
+    // The failing A14 Apple Log 2 block has identical stored LOG words;
+    // FP32 emulation reproduces its Cr tie with a one-ULP luma change.
+    float y00 = metal::fma(p00.b, wY.b, metal::fma(p00.g, wY.g, p00.r * wY.r));
+    float y10 = metal::fma(p10.b, wY.b, metal::fma(p10.g, wY.g, p10.r * wY.r));
+    float y01 = metal::fma(p01.b, wY.b, metal::fma(p01.g, wY.g, p01.r * wY.r));
+    float y11 = metal::fma(p11.b, wY.b, metal::fma(p11.g, wY.g, p11.r * wY.r));
 
     // 10-bit Video Range quantization (SMPTE / ITU standard):
     // Y: 64 to 940 (range = 876) -> [64..940] / 65535 * 64
@@ -1180,8 +1184,11 @@ kernel void cropAndPack420Experiment(
     // ITU-R BT.2020 / HEVC Type 0 horizontally left-cosited chroma sampling:
     // Aligns chroma phase with the left luma column (x = 0, y = 0.5) to eliminate
     // 0.5-pixel color fringing on high-contrast vertical transitions.
-    float3 avgRGB = 0.375f * (p00 + p01) + 0.125f * (p10 + p11);
-    float avgY = 0.375f * (y00 + y01) + 0.125f * (y10 + y11);
+    // Keep the left-column multiply fused with the weighted right column.
+    // Reversing this contraction or splitting it into two rounded products
+    // moves the diagnosed Cr input from 519.49993896484375 to 519.5.
+    float3 avgRGB = metal::fma(float3(0.375f), p00 + p01, 0.125f * (p10 + p11));
+    float avgY = metal::fma(0.375f, y00 + y01, 0.125f * (y10 + y11));
     float cb = (avgRGB.b - avgY) * kInvChromaB;
     float cr = (avgRGB.r - avgY) * kInvChromaR;
 
