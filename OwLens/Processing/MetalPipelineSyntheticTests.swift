@@ -935,13 +935,20 @@ extension MetalPipeline {
         }
         trimMemory()
         reference.trimMemory()
-        guard let full = input(4032, 3024) else { return false }
-        // Real output geometries: native 4:3, binned 4:3, wide crop, and fractional zoom.
-        for (w, h, zoom, bin) in [(4032,3024,Float(1),false), (2016,1512,Float(1),true),
-                                 (1920,1080,Float(1),false), (2016,1512,Float(1.5),false)] {
-            guard configure(reference, curve: .sLog3Cine, pattern: 0, zoom: zoom,
+        // Include actual RAW buffer sizes from A14 camera reports. The ultrawide
+        // delivers 4224x3024, not the nominal 4032x3024 sensor format; binning
+        // therefore leaves a 2112x1512 scene which still needs a center crop.
+        let geometries: [(Int, Int, Int, Int, Float, Bool, LogCurveType)] = [
+            (4032,3024,4032,3024,1,false,.sLog3Cine), (4032,3024,2016,1512,1,true,.sLog3Cine),
+            (4032,3024,1920,1080,1,false,.sLog3Cine), (4032,3024,2016,1512,1.5,false,.sLog3Cine),
+            (4224,3024,2016,1512,1,true,.sLog3Cine), (4224,3024,2016,1512,1,true,.appleLog2),
+            (4032,3024,2016,1512,1,false,.sLog3Cine), (4032,3024,2016,1512,1,false,.appleLog2)
+        ]
+        for (rawW, rawH, w, h, zoom, bin, curve) in geometries {
+            guard let full = input(rawW, rawH) else { return false }
+            guard configure(reference, curve: curve, pattern: 0, zoom: zoom,
                             denoise: 1, gain: true, is422: false),
-                  configure(self, curve: .sLog3Cine, pattern: 0, zoom: zoom,
+                  configure(self, curve: curve, pattern: 0, zoom: zoom,
                             denoise: 1, gain: true, is422: false) else { return false }
             benchmarkEnableFusedLogPacking = false
             guard let control = snapshot(self, full, w, h, binned: bin,
@@ -952,14 +959,14 @@ extension MetalPipeline {
             do {
                 guard let baseline = snapshot(reference, full, w, h, binned: bin,
                           flip: true, clipping: true, readback: true, expectFusion: false)?.1 else { return false }
-                independentOK = compare(baseline, control, label: "real output \(w)x\(h) release-reference vs same-library unfused",
-                                        w: w, h: h, curve: .sLog3Cine, is422: false)
+                independentOK = compare(baseline, control, label: "RAW \(rawW)x\(rawH) curve=\(curve) output \(w)x\(h) release-reference vs same-library unfused",
+                                        w: w, h: h, curve: curve, is422: false)
             }
             benchmarkEnableFusedLogPacking = true
             guard let candidate = snapshot(self, full, w, h, binned: bin,
                       flip: true, clipping: true, readback: true, expectFusion: true)?.1 else { return false }
-            let candidateOK = compare(control, candidate, label: "real output \(w)x\(h) same-library unfused vs fused",
-                                      w: w, h: h, curve: .sLog3Cine, is422: false)
+            let candidateOK = compare(control, candidate, label: "RAW \(rawW)x\(rawH) curve=\(curve) output \(w)x\(h) same-library unfused vs fused",
+                                      w: w, h: h, curve: curve, is422: false)
             guard independentOK, candidateOK else { return false }
             comparisons += 1
             // Interleave same-library unfused and fused paths to isolate this change;
@@ -978,12 +985,12 @@ extension MetalPipeline {
                 let ordered = values.sorted()
                 return (ordered[3] + ordered[4]) / 2
             }
-            print("[FusedPacking] \(device.name) \(w)x\(h) zoom=\(zoom) binned=\(bin) unfused_ms=\(medians[0]) fused_ms=\(medians[1]) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) pixels=exact")
+            print("[FusedPacking] \(device.name) RAW=\(rawW)x\(rawH) curve=\(curve) \(w)x\(h) zoom=\(zoom) binned=\(bin) unfused_ms=\(medians[0]) fused_ms=\(medians[1]) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) pixels=exact")
             trimMemory()
             reference.trimMemory()
         }
         print("[FusedPacking] PASS fused=\(comparisons) fallback=\(fallbackComparisons) complete packed + RGBA16Float comparisons")
-        return comparisons == 52 && fallbackComparisons == 48
+        return comparisons == 56 && fallbackComparisons == 48
     }
 
     func runCropRegionRegression(referencePipeline: MetalPipeline? = nil) -> Bool {
