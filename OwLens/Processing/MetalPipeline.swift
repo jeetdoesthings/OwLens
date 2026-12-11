@@ -168,10 +168,19 @@ final class MetalPipeline: @unchecked Sendable {
     func resetLivePackingCounts() { livePackingCounts.withLock { $0.removeAll(keepingCapacity: true) } }
     var livePackingSummary: String { livePackingCounts.withLock { counts in counts.keys.sorted().map { "\($0)=\(counts[$0, default: 0])" }.joined(separator: ",") } }
     static func selectiveFusionEligible(machine: String, sceneWidth: Int, sceneHeight: Int, width: Int, height: Int, crop: CropParams, curve: LogCurveType, is422: Bool) -> Bool {
-        guard machine == "iPhone13,3", !is422, curve != .linear,
-              sceneWidth == width, sceneHeight == height,
-              (width == 2016 && height == 1512 && crop.rawBinScale == 2 || width == 4032 && height == 3024 && crop.rawBinScale == 1) else { return false }
-        return crop.scaleX == 1 && crop.scaleY == 1 && crop.startX == 0.5 && crop.startY == 0.5
+        guard machine == "iPhone13,3", !is422,
+              curve == .sLog3Cine || curve == .appleLog2,
+              crop.scaleX == 1, crop.scaleY == 1, crop.startY == 0.5 else { return false }
+        // Actual ultrawide RAW 4224x3024, binned to 2112x1512,
+        // then a centered 2016x1512 crop (48 texels per side).
+        if sceneWidth == 2112, sceneHeight == 1512,
+           width == 2016, height == 1512, crop.rawBinScale == 2 {
+            return crop.startX == 48.5
+        }
+        // Full native unbinned output was faster in all three synthetic runs.
+        // Native binned 2016x1512 was mixed; leave it on the stable path.
+        return sceneWidth == 4032 && sceneHeight == 3024 && width == 4032 && height == 3024
+            && crop.rawBinScale == 1 && crop.startX == 0.5
     }
     private let fusedPackingDisabledAfterError = OSAllocatedUnfairLock(initialState: false)
     var benchmarkHasFusedLogPacking: Bool { fusedLogPackingPipeline != nil }

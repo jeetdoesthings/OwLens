@@ -286,16 +286,17 @@ struct RootView: View {
         try? await Task.sleep(for: .seconds(3))
         guard !Task.isCancelled, !viewModel.isRecording, UIApplication.shared.applicationState == .active else { return }
         let sustained = args.contains("-OwLensSustainedTest")
-        if sustained && ProcessInfo.processInfo.thermalState.rawValue > ProcessInfo.ThermalState.fair.rawValue {
+        let guarded = sustained || args.contains("-OwLensGuardedTest")
+        if guarded && ProcessInfo.processInfo.thermalState.rawValue > ProcessInfo.ThermalState.fair.rawValue {
             print("[LiveCopyTest] ABORT thermal=\(ProcessInfo.processInfo.thermalState.rawValue)"); return
         }
         viewModel.startRecording()
         guard viewModel.isRecording else { print("[LiveCopyTest] ABORT start failed"); return }
         print("[LiveCopyTest] RECORDING method=\(method)")
-        for _ in 0..<(sustained ? 60 : 10) {
+        for _ in 0..<(sustained ? 60 : (guarded ? 20 : 10)) {
             try? await Task.sleep(for: .seconds(1))
             if Task.isCancelled || !viewModel.isRecording { break }
-            if sustained && ProcessInfo.processInfo.thermalState.rawValue > ProcessInfo.ThermalState.fair.rawValue {
+            if guarded && ProcessInfo.processInfo.thermalState.rawValue > ProcessInfo.ThermalState.fair.rawValue {
                 print("[LiveCopyTest] STOP thermal=\(ProcessInfo.processInfo.thermalState.rawValue)"); break
             }
         }

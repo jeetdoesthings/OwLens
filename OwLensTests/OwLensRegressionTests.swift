@@ -659,20 +659,24 @@ final class OwLensRegressionTests: XCTestCase {
 
     #if DEBUG
     func testSelectiveFusionGeometryPolicy() {
-        let native = CropParams(scaleX: 1, scaleY: 1, startX: 0.5, startY: 0.5, flip180: 0, rawBinScale: 2)
-        func eligible(_ crop: CropParams, machine: String = "iPhone13,3", scene: (Int, Int) = (2016,1512), output: (Int, Int) = (2016,1512), curve: LogCurveType = .sLog3Cine, is422: Bool = false) -> Bool {
+        let ultra = CropParams(scaleX: 1, scaleY: 1, startX: 48.5, startY: 0.5, flip180: 0, rawBinScale: 2)
+        func eligible(_ crop: CropParams, machine: String = "iPhone13,3", scene: (Int, Int) = (2112,1512), output: (Int, Int) = (2016,1512), curve: LogCurveType = .sLog3Cine, is422: Bool = false) -> Bool {
             MetalPipeline.selectiveFusionEligible(machine: machine, sceneWidth: scene.0, sceneHeight: scene.1, width: output.0, height: output.1, crop: crop, curve: curve, is422: is422)
         }
-        XCTAssertTrue(eligible(native)); XCTAssertTrue(eligible(native, curve: .appleLog2))
-        var flipped = native; flipped.flip180 = 1; XCTAssertTrue(eligible(flipped))
+        XCTAssertTrue(eligible(ultra)); XCTAssertTrue(eligible(ultra, curve: .appleLog2))
+        var flipped = ultra; flipped.flip180 = 1; XCTAssertTrue(eligible(flipped))
+        var native = ultra; native.startX = 0.5
+        XCTAssertFalse(eligible(native, scene: (2016,1512)))
         var full = native; full.rawBinScale = 1
         XCTAssertTrue(eligible(full, scene: (4032,3024), output: (4032,3024)))
-        XCTAssertFalse(eligible(full)); XCTAssertFalse(eligible(native, machine: "unknown"))
-        XCTAssertFalse(eligible(native, is422: true)); XCTAssertFalse(eligible(native, curve: .linear))
-        XCTAssertFalse(eligible(native, output: (1920,1080)))
-        XCTAssertFalse(eligible(native, scene: (4032,3024)))
-        var zoom = native; zoom.scaleX = 0.75; XCTAssertFalse(eligible(zoom))
-        var crop = native; crop.startY = 12.5; XCTAssertFalse(eligible(crop))
+        XCTAssertFalse(eligible(full, scene: (4032,3024)))
+        XCTAssertFalse(eligible(ultra, machine: "unknown"))
+        XCTAssertFalse(eligible(ultra, is422: true)); XCTAssertFalse(eligible(ultra, curve: .linear))
+        XCTAssertFalse(eligible(ultra, output: (1920,1080)))
+        XCTAssertFalse(eligible(ultra, scene: (4032,3024)))
+        var zoom = ultra; zoom.scaleX = 0.75; XCTAssertFalse(eligible(zoom))
+        var crop = ultra; crop.startY = 12.5; XCTAssertFalse(eligible(crop))
+        var offset = ultra; offset.startX = 47.5; XCTAssertFalse(eligible(offset))
     }
 
     func testCPUCopyCandidateRejectsIncompatibleBuffersAndPreservesPadding() throws {
