@@ -729,6 +729,24 @@ extension MetalPipeline {
             let ms = pipe.benchmarkGPUTimeMs
             guard ms.isFinite, ms > 0 else { return nil }
             guard readback else { return (ms, nil) }
+            let expectedFormat = pipe.use422Encoding ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+                : (pipe.curveType == .linear ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+            guard CVPixelBufferGetPixelFormatType(pb) == expectedFormat,
+                  CVPixelBufferGetWidth(pb) == w, CVPixelBufferGetHeight(pb) == h,
+                  log.texture.pixelFormat == .rgba16Float,
+                  log.texture.width == w, log.texture.height == h else {
+                print("[FusedPacking] FAIL unexpected output format or dimensions")
+                return nil
+            }
+            if expectedFormat != kCVPixelFormatType_32BGRA {
+                guard CVPixelBufferIsPlanar(pb), CVPixelBufferGetPlaneCount(pb) == 2,
+                      CVPixelBufferGetWidthOfPlane(pb, 0) == w, CVPixelBufferGetHeightOfPlane(pb, 0) == h,
+                      CVPixelBufferGetWidthOfPlane(pb, 1) == w / 2,
+                      CVPixelBufferGetHeightOfPlane(pb, 1) == (pipe.use422Encoding ? h : h / 2) else {
+                    print("[FusedPacking] FAIL unexpected YUV plane layout")
+                    return nil
+                }
+            } else if CVPixelBufferIsPlanar(pb) { return nil }
             guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
             var data = Data()
             if CVPixelBufferIsPlanar(pb) {
@@ -765,6 +783,87 @@ extension MetalPipeline {
             }
             data.append(half)
             return (ms, data)
+        }
+        // Keep the exact-byte acceptance criterion. Only scan individual words
+        // on failure, reporting each component separately (including LOG alpha).
+        func compare(_ lhs: Data, _ rhs: Data, label: String, w: Int, h: Int,
+                     curve: LogCurveType, is422: Bool) -> Bool {
+            if lhs == rhs { return true }
+            print("[FusedPacking] PIXEL MISMATCH \(label)")
+            let planar = is422 || curve != .linear
+            let segments: [(name: String, width: Int, height: Int, channels: [String], bytes: Int)] =
+                (planar ? [("Y", w, h, ["Y"], 2),
+                           ("UV", w / 2, is422 ? h : h / 2, ["Cb", "Cr"], 2)]
+                        : [("BGRA", w, h, ["B", "G", "R", "A"], 1)])
+                + [("RGBA16Float", w, h, ["R", "G", "B", "A"], 2)]
+            let packedBytes = segments.dropLast().reduce(0) {
+                $0 + $1.width * $1.height * $1.channels.count * $1.bytes
+            }
+            let expectedBytes = packedBytes + w * h * 8
+            guard lhs.count == expectedBytes, rhs.count == expectedBytes else {
+                print("[FusedPacking] \(label) byte counts lhs=\(lhs.count) rhs=\(rhs.count) expected=\(expectedBytes)")
+                return false
+            }
+            lhs.withUnsafeBytes { (a: UnsafeRawBufferPointer) in
+                rhs.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
+                    func word(_ buffer: UnsafeRawBufferPointer, _ offset: Int, _ bytes: Int) -> UInt16 {
+                        let low = UInt16(buffer[offset])
+                        return bytes == 1 ? low : low | (UInt16(buffer[offset + 1]) << 8)
+                    }
+                    func describe(_ value: UInt16, _ name: String) -> String {
+                        let bits = String(value, radix: 16)
+                        if name == "RGBA16Float" {
+                            return "0x\(bits)(\(Float(Float16(bitPattern: value))))"
+                        }
+                        if name == "Y" || name == "UV" {
+                            return "0x\(bits)(code=\(value >> 6),low=\(value & 63))"
+                        }
+                        return "0x\(bits)(\(value))"
+                    }
+                    var offset = 0
+                    for segment in segments {
+                        let n = segment.channels.count
+                        var counts = Array(repeating: 0, count: n)
+                        var maxWordDelta = counts
+                        var firstPixel: Int? = nil
+                        for pixel in 0..<(segment.width * segment.height) {
+                            for channel in 0..<n {
+                                let index = offset + (pixel * n + channel) * segment.bytes
+                                let av = word(a, index, segment.bytes), bv = word(b, index, segment.bytes)
+                                guard av != bv else { continue }
+                                if firstPixel == nil { firstPixel = pixel }
+                                counts[channel] += 1
+                                maxWordDelta[channel] = max(maxWordDelta[channel], abs(Int(av) - Int(bv)))
+                                if counts[channel] <= 4 {
+                                    print("[FusedPacking] \(label) \(segment.name).\(segment.channels[channel]) (\(pixel % segment.width),\(pixel / segment.width)) lhs=\(describe(av, segment.name)) rhs=\(describe(bv, segment.name))")
+                                }
+                            }
+                        }
+                        for channel in 0..<n {
+                            print("[FusedPacking] \(label) \(segment.name).\(segment.channels[channel]) differing=\(counts[channel])/\(segment.width * segment.height) maxStoredWordDelta=\(maxWordDelta[channel])")
+                        }
+                        // At the first packed mismatch, also print the source
+                        // half-float words used to produce that luma/chroma sample.
+                        if let pixel = firstPixel, segment.name == "Y" || segment.name == "UV" {
+                            let x = pixel % segment.width, y = pixel / segment.width
+                            let x0 = segment.name == "UV" ? x * 2 : x
+                            let y0 = segment.name == "UV" && !is422 ? y * 2 : y
+                            let blockW = segment.name == "UV" ? 2 : 1
+                            let blockH = segment.name == "UV" && !is422 ? 2 : 1
+                            for yy in y0..<min(h, y0 + blockH) {
+                                for xx in x0..<min(w, x0 + blockW) {
+                                    let base = packedBytes + (yy * w + xx) * 8
+                                    let left = (0..<4).map { describe(word(a, base + $0 * 2, 2), "RGBA16Float") }
+                                    let right = (0..<4).map { describe(word(b, base + $0 * 2, 2), "RGBA16Float") }
+                                    print("[FusedPacking] \(label) source RGBA (\(xx),\(yy)) lhs=\(left) rhs=\(right)")
+                                }
+                            }
+                        }
+                        offset += segment.width * segment.height * n * segment.bytes
+                    }
+                }
+            }
+            return false
         }
         func configure(_ pipe: MetalPipeline, curve: LogCurveType, pattern: Int32, zoom: Float, denoise: Float, gain: Bool, is422: Bool) -> Bool {
             pipe.thermalState = .nominal; pipe.processingQuality = .recordQuality
@@ -804,11 +903,30 @@ extension MetalPipeline {
                               flip: flip, clipping: clip, readback: true, expectFusion: false)?.1,
                           configure(self, curve: curve, pattern: pattern, zoom: zoom,
                                     denoise: denoise, gain: gain, is422: is422) else { return false }
+                    let context = "curve=\(curve) CFA=\(pattern) variant=\(variant)"
+                    benchmarkEnableFusedLogPacking = false
+                    guard let control = snapshot(self, small, w, h, binned: binned,
+                              flip: flip, clipping: clip, readback: true, expectFusion: false)?.1 else { return false }
+                    let controlOK = compare(baseline, control, label: "\(context) release-reference vs same-library unfused",
+                                            w: w, h: h, curve: curve, is422: is422)
                     benchmarkEnableFusedLogPacking = enable
                     guard let candidate = snapshot(self, small, w, h, binned: binned,
-                              flip: flip, clipping: clip, readback: true, expectFusion: expect)?.1,
-                          candidate == baseline else {
-                        print("[FusedPacking] PIXEL MISMATCH curve=\(curve) CFA=\(pattern) variant=\(variant)")
+                              flip: flip, clipping: clip, readback: true, expectFusion: expect)?.1 else { return false }
+                    let candidateOK = compare(control, candidate, label: "\(context) same-library unfused vs candidate",
+                                              w: w, h: h, curve: curve, is422: is422)
+                    if !controlOK || !candidateOK {
+                        _ = compare(baseline, candidate, label: "\(context) release-reference vs candidate",
+                                    w: w, h: h, curve: curve, is422: is422)
+                        // Repeat the control after the candidate to identify
+                        // state-dependent or nondeterministic output differences.
+                        benchmarkEnableFusedLogPacking = false
+                        if let repeatControl = snapshot(self, small, w, h, binned: binned,
+                                flip: flip, clipping: clip, readback: true, expectFusion: false)?.1 {
+                            let repeatOK = compare(control, repeatControl, label: "\(context) unfused control repeat",
+                                                   w: w, h: h, curve: curve, is422: is422)
+                            print("[FusedPacking] \(context) controlRepeatExact=\(repeatOK)")
+                        }
+                        print("[FusedPacking] \(context) independentControlExact=\(controlOK) candidateControlExact=\(candidateOK)")
                         return false
                     }
                     if expect { comparisons += 1 } else { fallbackComparisons += 1 }
@@ -823,17 +941,26 @@ extension MetalPipeline {
                                  (1920,1080,Float(1),false), (2016,1512,Float(1.5),false)] {
             guard configure(reference, curve: .sLog3Cine, pattern: 0, zoom: zoom,
                             denoise: 1, gain: true, is422: false),
-                  let baseline = snapshot(reference, full, w, h, binned: bin,
-                      flip: true, clipping: true, readback: true, expectFusion: false)?.1,
                   configure(self, curve: .sLog3Cine, pattern: 0, zoom: zoom,
                             denoise: 1, gain: true, is422: false) else { return false }
+            benchmarkEnableFusedLogPacking = false
+            guard let control = snapshot(self, full, w, h, binned: bin,
+                      flip: true, clipping: true, readback: true, expectFusion: false)?.1 else { return false }
+            // Scope the external snapshot to avoid retaining three full-frame
+            // byte arrays at once on a memory-constrained camera device.
+            let independentOK: Bool
+            do {
+                guard let baseline = snapshot(reference, full, w, h, binned: bin,
+                          flip: true, clipping: true, readback: true, expectFusion: false)?.1 else { return false }
+                independentOK = compare(baseline, control, label: "real output \(w)x\(h) release-reference vs same-library unfused",
+                                        w: w, h: h, curve: .sLog3Cine, is422: false)
+            }
             benchmarkEnableFusedLogPacking = true
             guard let candidate = snapshot(self, full, w, h, binned: bin,
-                      flip: true, clipping: true, readback: true, expectFusion: true)?.1,
-                  baseline == candidate else {
-                print("[FusedPacking] PIXEL MISMATCH real output \(w)x\(h)")
-                return false
-            }
+                      flip: true, clipping: true, readback: true, expectFusion: true)?.1 else { return false }
+            let candidateOK = compare(control, candidate, label: "real output \(w)x\(h) same-library unfused vs fused",
+                                      w: w, h: h, curve: .sLog3Cine, is422: false)
+            guard independentOK, candidateOK else { return false }
             comparisons += 1
             // Interleave same-library unfused and fused paths to isolate this change;
             // independent library byte comparisons above prevent self-reference.
