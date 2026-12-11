@@ -154,6 +154,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private var recordingLastExposureSeconds = 0.0
     private var recordingVideoMinDuration = 0.0
     private var recordingVideoMaxDuration = 0.0
+    private var recordingCopyMethods: [String: Int] = [:]
     private var recordingCopyMilliseconds = 0.0
     private var recordingMaxCopyMilliseconds = 0.0
     private var recordingMetadataMilliseconds = 0.0
@@ -1893,6 +1894,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 recordingLastExposureSeconds = 0
                 recordingVideoMinDuration = 0
                 recordingVideoMaxDuration = 0
+                recordingCopyMethods.removeAll(keepingCapacity: true)
                 recordingCopyMilliseconds = 0
                 recordingMaxCopyMilliseconds = 0
                 recordingMetadataMilliseconds = 0
@@ -1952,6 +1954,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 "sensorReleaseCount": String(recordingSensorReleaseCount),
                 "finishErrors": String(recordingFinishErrors),
                 "recoveredTicks": String(recordingRecoveredTicks), "exposureGaps": String(recordingExposureGaps),
+                "copyMethods": recordingCopyMethods.keys.sorted().map { "\($0)=\(recordingCopyMethods[$0, default: 0])" }.joined(separator: ","),
                 "meanCopyMs": String(recordingCopyMilliseconds / Double(max(1, recordingRawFrames))),
                 "maxCopyMs": String(recordingMaxCopyMilliseconds),
                 "meanMetadataMs": String(recordingMetadataMilliseconds / Double(max(1, recordingRawFrames))),
@@ -2264,9 +2267,11 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     /// Deep-copy Bayer plane into a pooled buffer so AVCapture can recycle its internal buffer and start the next RAW.
-    /// Uses zero-cost GPU MTLBlitCommandEncoder DMA (~0.2ms vs ~12ms CPU memcpy) and reuses existing IOSurfaces
-    /// to eliminate ~720 MB/s of runtime heap allocations and Mach IPC overhead.
-    private func copyBayerPixelBuffer(_ src: CVPixelBuffer) -> CVPixelBuffer? {
+    /// Reuses pooled IOSurfaces; neither path publishes the destination until the copy completes.
+    #if DEBUG
+    private static let benchmarkCPUCopy = ProcessInfo.processInfo.arguments.contains("-OwLensCPUCopy")
+    #endif
+    private func copyBayerPixelBuffer(_ src: CVPixelBuffer, method: inout String) -> CVPixelBuffer? {
         let width = CVPixelBufferGetWidth(src)
         let height = CVPixelBufferGetHeight(src)
         let format = CVPixelBufferGetPixelFormatType(src)
@@ -2295,7 +2300,14 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 
         guard let dst else { return nil }
 
-        // Fast path: GPU DMA Blit via Metal IOSurface zero-copy binding (~0.05ms)
+        #if DEBUG
+        if Self.benchmarkCPUCopy, Self.copyBayerCPUExperiment(src, to: dst) {
+            method = "cpuExperiment"
+            return dst
+        }
+        #endif
+
+        // Baseline GPU blit via Metal IOSurface binding.
         // Use dedicated blit queue so DMA copy never waits behind heavy Metal compute kernels
         let queue = blitCommandQueue ?? sharedCommandQueue
         if let device = metalDevice,
@@ -2342,7 +2354,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 // complete; otherwise the queued frames contend for/reuse an
                 // IOSurface and the RAW burst collapses under load.
                 cb.waitUntilCompleted()
-                if cb.status == .completed { return dst }
+                if cb.status == .completed { method = "gpu"; return dst }
             }
         }
 
@@ -2370,8 +2382,45 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 )
             }
         }
+        method = "cpuFallback"
         return dst
     }
+
+    #if DEBUG
+    static func copyBayerCPUExperiment(_ src: CVPixelBuffer, to dst: CVPixelBuffer) -> Bool {
+        let width = CVPixelBufferGetWidth(src)
+        let height = CVPixelBufferGetHeight(src)
+        guard width > 0, height > 0, width <= Int.max / 2,
+              !CVPixelBufferIsPlanar(src), !CVPixelBufferIsPlanar(dst),
+              CVPixelBufferGetWidth(dst) == width, CVPixelBufferGetHeight(dst) == height,
+              CVPixelBufferGetPixelFormatType(src) == CVPixelBufferGetPixelFormatType(dst) else { return false }
+        switch CVPixelBufferGetPixelFormatType(src) {
+        case kCVPixelFormatType_14Bayer_RGGB, kCVPixelFormatType_14Bayer_GRBG,
+             kCVPixelFormatType_14Bayer_GBRG, kCVPixelFormatType_14Bayer_BGGR: break
+        default: return false
+        }
+        guard CVPixelBufferLockBaseAddress(src, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(src, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(dst, []) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(dst, []) }
+        guard let srcBase = CVPixelBufferGetBaseAddress(src),
+              let dstBase = CVPixelBufferGetBaseAddress(dst) else { return false }
+        let srcBPR = CVPixelBufferGetBytesPerRow(src)
+        let dstBPR = CVPixelBufferGetBytesPerRow(dst)
+        let copyW = width * 2
+        guard srcBPR >= copyW, dstBPR >= copyW,
+              srcBPR <= CVPixelBufferGetDataSize(src) / height,
+              dstBPR <= CVPixelBufferGetDataSize(dst) / height else { return false }
+        if srcBPR == copyW && dstBPR == copyW {
+            memcpy(dstBase, srcBase, copyW * height)
+        } else {
+            for y in 0..<height {
+                memcpy(dstBase.advanced(by: y * dstBPR), srcBase.advanced(by: y * srcBPR), copyW)
+            }
+        }
+        return true
+    }
+    #endif
 }
 
 // MARK: - Photo delegate
@@ -2476,7 +2525,8 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         }
         // CRITICAL: copy into our pooled buffer so system can recycle systemBuffer.
         let copyStart = CACurrentMediaTime()
-        guard let owned = copyBayerPixelBuffer(systemBuffer) else {
+        var copyMethod = "unknown"
+        guard let owned = copyBayerPixelBuffer(systemBuffer, method: &copyMethod) else {
             captureLock.withLock {
                 if captureSessionIDs[requestID] == recordingSessionCounter { recordingCopyFailures += 1 }
             }
@@ -2576,6 +2626,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
             if id > 0 && id == recordingSessionCounter {
                 recordingRawFrames += 1
                 recordingLastExposureSeconds = exposureDuration
+                recordingCopyMethods[copyMethod, default: 0] += 1
                 recordingCopyMilliseconds += copyMilliseconds
                 recordingMaxCopyMilliseconds = max(recordingMaxCopyMilliseconds, copyMilliseconds)
                 recordingMetadataMilliseconds += metadataMilliseconds

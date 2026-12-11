@@ -236,6 +236,12 @@ struct RootView: View {
                 }
             }
         }
+        #if DEBUG
+        .task {
+            guard ProcessInfo.processInfo.arguments.contains("-OwLensLiveCopyTest") else { return }
+            await runLiveCopyTest()
+        }
+        #endif
         .onDisappear {
             focusReticleWorkItem?.cancel()
             focusReticleWorkItem = nil
@@ -246,6 +252,51 @@ struct RootView: View {
             if permissionDenied { requestCameraPermission() }
         }
     }
+
+    #if DEBUG
+    /// Explicit device-only launch argument. One bounded recording using normal camera and save paths.
+    @MainActor
+    private func runLiveCopyTest() async {
+        let args = ProcessInfo.processInfo.arguments
+        let method = args.contains("-OwLensCPUCopy") ? "cpu" : "gpu"
+        print("[LiveCopyTest] BEGIN method=\(method)")
+        for _ in 0..<120 {
+            guard !Task.isCancelled else { return }
+            if viewModel.isCameraReady && !viewModel.isSwitchingLens && !viewModel.isSwitchingMic && !viewModel.isSaving { break }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        guard viewModel.isCameraReady, !viewModel.isRecording, !viewModel.isSaving, !Task.isCancelled else {
+            print("[LiveCopyTest] ABORT camera not ready"); return
+        }
+        let requestedLens: AVCaptureDevice.DeviceType? = args.contains("-OwLensTestUltrawide") ? .builtInUltraWideCamera : (args.contains("-OwLensTestTelephoto") ? .builtInTelephotoCamera : nil)
+        if let requestedLens {
+            guard !viewModel.controlsLocked, let lens = viewModel.availableLenses.first(where: { $0.deviceType == requestedLens }) else {
+                print("[LiveCopyTest] ABORT test lens unavailable or locked"); return
+            }
+            viewModel.selectedLens = lens
+            for _ in 0..<120 {
+                guard !Task.isCancelled else { return }
+                if !viewModel.isSwitchingLens && viewModel.captureController.currentLensUniqueID == lens.uniqueID { break }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            guard !viewModel.isSwitchingLens, viewModel.captureController.currentLensUniqueID == lens.uniqueID else {
+                print("[LiveCopyTest] ABORT test lens switch failed"); return
+            }
+        }
+        try? await Task.sleep(for: .seconds(3))
+        guard !Task.isCancelled, !viewModel.isRecording, UIApplication.shared.applicationState == .active else { return }
+        viewModel.startRecording()
+        guard viewModel.isRecording else { print("[LiveCopyTest] ABORT start failed"); return }
+        print("[LiveCopyTest] RECORDING method=\(method)")
+        try? await Task.sleep(for: .seconds(10))
+        if viewModel.isRecording { viewModel.stopRecording() }
+        for _ in 0..<240 {
+            if !viewModel.isSaving { break }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        print("[LiveCopyTest] END method=\(method) saving=\(viewModel.isSaving)")
+    }
+    #endif
 
     // MARK: - Focus Reticle View
 

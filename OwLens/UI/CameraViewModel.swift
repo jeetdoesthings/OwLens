@@ -2258,6 +2258,10 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     }
 
     private func persistConfiguration() {
+        #if DEBUG
+        // Lens switches made by the explicit live benchmark must not overwrite the user's saved camera configuration.
+        if ProcessInfo.processInfo.arguments.contains("-OwLensLiveCopyTest") { return }
+        #endif
         guard preferences.rememberSettings, !restoringConfiguration, isCameraReady,
               !isRecording, !isSaving, !isSwitchingLens, !isSwitchingMic else { return }
         let value = currentConfiguration()

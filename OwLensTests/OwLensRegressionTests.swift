@@ -774,6 +774,13 @@ final class OwLensRegressionTests: XCTestCase {
             return (ms(start, end), ms(start, waitStart), ms(waitStart, end), gpuMs)
         }
 
+        #if DEBUG
+        // Verify the actual candidate helper against the same poisoned full-size Bayer buffer.
+        try poisonDestination()
+        XCTAssertTrue(CaptureController.copyBayerCPUExperiment(source, to: destination))
+        try verifyVisibleBytes()
+        print("[RAWCopy] CPU candidate helper exact visible-byte check passed")
+        #endif
         let warmup = 2, rounds = 20
         var cpuWall = [Double](), cpuMemcpy = [Double]()
         var gpuWall = [Double](), gpuSetup = [Double](), gpuWait = [Double](), gpuExecution = [Double]()
