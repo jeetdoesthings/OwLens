@@ -180,7 +180,9 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
 
     /// High-speed direct preview feed to MTKView. Eliminates per-frame SwiftUI re-renders.
     let previewFeed = PreviewFeed()
-    @Published private(set) var isScreenDimmed = false
+    // The control reflects the remembered choice. The actual screen is temporarily
+    // restored while the app is inactive and dimmed again when it returns.
+    @Published private(set) var isScreenDimmed = CameraScreenDimming.isRememberedEnabled()
     private var dimmedScreen: UIScreen?
     private var brightnessBeforeDimming: CGFloat?
     private var appliedDimBrightness: CGFloat?
@@ -1027,6 +1029,14 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             }
             .store(in: &cancellables)
 
+        NotificationCenter.default.publisher(for: UIScene.didActivateNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.isCameraReady else { return }
+                self.applyRememberedScreenDimming()
+            }
+            .store(in: &cancellables)
+
         captureController.onRawFrameData = { [weak self] frameData in
             self?.handleIncomingFrame(frameData)
         }
@@ -1176,6 +1186,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             scheduleMicRefresh()
         }
         updateLevelMonitoring()
+        if isCameraReady { applyRememberedScreenDimming() }
 
         print("[CameraViewModel] App active — capture resumed")
     }
@@ -1184,6 +1195,8 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
 
     private func enterCameraRecovery(reason: String) {
         if isRecording { stopRecording() }
+
+        restoreScreenBrightness()
 
         pendingMediaResetResume = false
         needsCameraRebuild = true
@@ -1342,6 +1355,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         if isAppActive {
             captureController.startSession()
             UIApplication.shared.isIdleTimerDisabled = true
+            applyRememberedScreenDimming()
         } else {
             captureController.stopSession()
         }
@@ -1517,19 +1531,28 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
 
     func toggleScreenDimming() {
         if isScreenDimmed {
+            isScreenDimmed = false
+            CameraScreenDimming.rememberEnabled(false)
             restoreScreenBrightness()
             showToast("Screen Dimming: OFF")
             return
         }
+        isScreenDimmed = true
+        CameraScreenDimming.rememberEnabled(true)
+        applyRememberedScreenDimming()
+        showToast("Screen Dimming: ON")
+    }
+
+    private func applyRememberedScreenDimming() {
+        guard isScreenDimmed, dimmedScreen == nil,
+              UIApplication.shared.applicationState == .active else { return }
         guard let screen = activeCameraScreen() else { return }
         let original = screen.brightness
         let dimmed = CameraScreenDimming.dimmedBrightness(from: original)
         dimmedScreen = screen
         brightnessBeforeDimming = original
         appliedDimBrightness = dimmed
-        isScreenDimmed = true
         screen.brightness = dimmed
-        showToast("Screen Dimming: ON")
     }
 
     private func handleScreenBrightnessChange() {
@@ -1537,13 +1560,14 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
               !CameraScreenDimming.shouldRestore(current: screen.brightness, applied: applied) else { return }
         // The user's brightness adjustment wins; never fight auto-brightness.
         clearScreenDimmingState()
+        isScreenDimmed = false
+        CameraScreenDimming.rememberEnabled(false)
     }
 
     private func clearScreenDimmingState() {
         dimmedScreen = nil
         brightnessBeforeDimming = nil
         appliedDimBrightness = nil
-        isScreenDimmed = false
     }
 
     private func restoreScreenBrightness() {
@@ -1551,7 +1575,14 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
               let applied = appliedDimBrightness else { return }
         let restore = CameraScreenDimming.shouldRestore(current: screen.brightness, applied: applied)
         clearScreenDimmingState()
-        if restore { screen.brightness = original }
+        if restore {
+            screen.brightness = original
+        } else {
+            // Respect a manual/automatic adjustment that happened before the
+            // brightness notification was delivered during app deactivation.
+            isScreenDimmed = false
+            CameraScreenDimming.rememberEnabled(false)
+        }
     }
 
     private func beginRecordingEnergySample() {

@@ -1,5 +1,7 @@
 import AVFoundation
 import CoreVideo
+import Metal
+import IOSurface
 import XCTest
 import simd
 @testable import OwLens
@@ -52,6 +54,21 @@ final class OwLensRegressionTests: XCTestCase {
         XCTAssertTrue(CameraScreenDimming.shouldRestore(current: 0.152, applied: 0.15))
         XCTAssertFalse(CameraScreenDimming.shouldRestore(current: 0.4, applied: 0.15))
         XCTAssertFalse(CameraScreenDimming.shouldRestore(current: 0.05, applied: 0.15))
+    }
+
+    func testScreenDimmingPreferenceSurvivesRelaunchIndependentlyOfCameraSettings() throws {
+        let suite = "OwLens.DimmingTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(CameraScreenDimming.isRememberedEnabled(in: defaults))
+        CameraScreenDimming.rememberEnabled(true, in: defaults)
+        XCTAssertTrue(CameraScreenDimming.isRememberedEnabled(in: defaults))
+        var preferences = CameraPreferences()
+        preferences.rememberSettings = false
+        preferences.save(to: defaults)
+        XCTAssertTrue(CameraScreenDimming.isRememberedEnabled(in: defaults))
+        CameraScreenDimming.rememberEnabled(false, in: defaults)
+        XCTAssertFalse(CameraScreenDimming.isRememberedEnabled(in: defaults))
     }
 
     func testFreshCaptureFrameRequiresValidRecentHostTime() {
@@ -640,12 +657,197 @@ final class OwLensRegressionTests: XCTestCase {
         #endif
     }
 
+    func testFullSizeRAWCopyBenchmark() throws {
+        #if targetEnvironment(simulator)
+        throw XCTSkip("Requires native IOSurface Metal blit timing")
+        #else
+        enum CopyError: Error { case lockFailed, invalidStride, incorrectBytes, blitFailed }
+        let width = 4032, height = 3024
+        let visibleRowBytes = width * MemoryLayout<UInt16>.stride
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:],
+                          kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
+        func makeBuffer() throws -> CVPixelBuffer {
+            var buffer: CVPixelBuffer?
+            let status = CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_14Bayer_RGGB,
+                                             attributes, &buffer)
+            XCTAssertEqual(status, kCVReturnSuccess)
+            return try XCTUnwrap(buffer)
+        }
+        let source = try makeBuffer(), destination = try makeBuffer()
+        let sourceSurface = try XCTUnwrap(CVPixelBufferGetIOSurface(source)).takeUnretainedValue()
+        let destinationSurface = try XCTUnwrap(CVPixelBufferGetIOSurface(destination)).takeUnretainedValue()
+        let srcStride = CVPixelBufferGetBytesPerRow(source)
+        let dstStride = CVPixelBufferGetBytesPerRow(destination)
+        guard srcStride >= visibleRowBytes, dstStride >= visibleRowBytes else { throw CopyError.invalidStride }
+        let srcDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Unorm,
+            width: width, height: height, mipmapped: false)
+        srcDesc.storageMode = .shared
+        srcDesc.usage = [.shaderRead]
+        let dstDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Unorm,
+            width: width, height: height, mipmapped: false)
+        dstDesc.storageMode = .shared
+        dstDesc.usage = [.shaderRead, .shaderWrite]
+        let origin = MTLOrigin(x: 0, y: 0, z: 0)
+        let size = MTLSize(width: width, height: height, depth: 1)
+
+        func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+        func ms(_ start: UInt64, _ end: UInt64) -> Double { Double(end - start) / 1_000_000 }
+        func withBase(_ buffer: CVPixelBuffer, flags: CVPixelBufferLockFlags,
+                      _ body: (UnsafeMutableRawPointer) throws -> Void) throws {
+            guard CVPixelBufferLockBaseAddress(buffer, flags) == kCVReturnSuccess else { throw CopyError.lockFailed }
+            defer { CVPixelBufferUnlockBaseAddress(buffer, flags) }
+            try body(XCTUnwrap(CVPixelBufferGetBaseAddress(buffer)))
+        }
+
+        // Populate all visible sensels with deterministic, nonuniform 14-bit values.
+        // Poison every destination before copying; stale output cannot pass verification.
+        try withBase(source, flags: []) { base in
+            memset(base, 0xA5, srcStride * height)
+            for y in 0..<height {
+                let row = base.advanced(by: y * srcStride).assumingMemoryBound(to: UInt16.self)
+                for x in 0..<width {
+                    row[x] = UInt16((x * 131 + y * 293 + (x ^ y) * 17) & 0x3FFF)
+                }
+            }
+        }
+        func poisonDestination() throws {
+            try withBase(destination, flags: []) { base in
+                memset(base, 0xFF, dstStride * height)
+            }
+        }
+        func verifyVisibleBytes() throws {
+            try withBase(source, flags: .readOnly) { src in
+                try withBase(destination, flags: .readOnly) { dst in
+                    for y in 0..<height {
+                        guard memcmp(src.advanced(by: y * srcStride), dst.advanced(by: y * dstStride),
+                                     visibleRowBytes) == 0 else {
+                            XCTFail("RAW copy differs at row \(y)")
+                            throw CopyError.incorrectBytes
+                        }
+                    }
+                }
+            }
+        }
+        func cpuCopy() throws -> (wall: Double, memcpy: Double) {
+            let start = now()
+            var copyMs = 0.0
+            try withBase(source, flags: .readOnly) { src in
+                try withBase(destination, flags: []) { dst in
+                    let copyStart = now()
+                    // Match capture's CPU fallback including stride/padding behavior.
+                    if srcStride == dstStride {
+                        memcpy(dst, src, srcStride * height)
+                    } else {
+                        for y in 0..<height {
+                            memcpy(dst.advanced(by: y * dstStride), src.advanced(by: y * srcStride),
+                                   min(srcStride, dstStride))
+                        }
+                    }
+                    copyMs = ms(copyStart, now())
+                }
+            }
+            return (ms(start, now()), copyMs)
+        }
+        func gpuCopy() throws -> (wall: Double, setup: Double, wait: Double, gpu: Double?) {
+            let start = now()
+            // Cached descriptors and queue, fresh surface bindings/encoder, exactly as capture.
+            let src = try XCTUnwrap(device.makeTexture(descriptor: srcDesc, iosurface: sourceSurface, plane: 0))
+            let dst = try XCTUnwrap(device.makeTexture(descriptor: dstDesc, iosurface: destinationSurface, plane: 0))
+            let cb = try XCTUnwrap(queue.makeCommandBuffer())
+            let blit = try XCTUnwrap(cb.makeBlitCommandEncoder())
+            blit.copy(from: src, sourceSlice: 0, sourceLevel: 0, sourceOrigin: origin,
+                      sourceSize: size, to: dst, destinationSlice: 0, destinationLevel: 0,
+                      destinationOrigin: origin)
+            blit.endEncoding()
+            let waitStart = now()
+            cb.commit()
+            cb.waitUntilCompleted()
+            let end = now()
+            guard cb.status == .completed else {
+                XCTFail("RAW blit failed: \(String(describing: cb.error))")
+                throw CopyError.blitFailed
+            }
+            let gpuMs = cb.gpuStartTime > 0 && cb.gpuEndTime > cb.gpuStartTime
+                ? (cb.gpuEndTime - cb.gpuStartTime) * 1000 : nil
+            return (ms(start, end), ms(start, waitStart), ms(waitStart, end), gpuMs)
+        }
+
+        let warmup = 2, rounds = 20
+        var cpuWall = [Double](), cpuMemcpy = [Double]()
+        var gpuWall = [Double](), gpuSetup = [Double](), gpuWait = [Double](), gpuExecution = [Double]()
+        let thermalStart = ProcessInfo.processInfo.thermalState.rawValue
+        for round in 0..<(warmup + rounds) {
+            // Alternate first path to reduce ordering/cache/thermal bias. Poisoning,
+            // full visible-byte verification and allocation of buffers are untimed.
+            for offset in 0..<2 {
+                try autoreleasepool {
+                    try poisonDestination()
+                    if (round + offset) % 2 == 0 {
+                        let timing = try cpuCopy()
+                        if round >= warmup {
+                            cpuWall.append(timing.wall); cpuMemcpy.append(timing.memcpy)
+                        }
+                    } else {
+                        let timing = try gpuCopy()
+                        if round >= warmup {
+                            gpuWall.append(timing.wall); gpuSetup.append(timing.setup); gpuWait.append(timing.wait)
+                            if let gpu = timing.gpu { gpuExecution.append(gpu) }
+                        }
+                    }
+                    try verifyVisibleBytes()
+                }
+            }
+        }
+        func report(_ label: String, _ values: [Double]) {
+            let sorted = values.sorted()
+            guard !sorted.isEmpty else {
+                print("[RAWCopy] \(label) unavailable")
+                return
+            }
+            let mid = sorted.count / 2
+            let median = sorted.count % 2 == 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
+            let p95 = sorted[max(0, Int(ceil(Double(sorted.count) * 0.95)) - 1)]
+            print(String(format: "[RAWCopy] %@ n=%d median_ms=%.3f p95_ms=%.3f", label, sorted.count, median, p95))
+        }
+        XCTAssertEqual(cpuWall.count, rounds)
+        XCTAssertEqual(gpuWall.count, rounds)
+        print("[RAWCopy] \(device.name) \(width)x\(height) visible_bytes=\(visibleRowBytes * height) src_stride=\(srcStride) dst_stride=\(dstStride) exact_checks=\((warmup + rounds) * 2) thermal=\(thermalStart)->\(ProcessInfo.processInfo.thermalState.rawValue) isolated_warm_buffers=true")
+        report("CPU lock+memcpy+unlock wall", cpuWall)
+        report("CPU memcpy only", cpuMemcpy)
+        report("GPU bind+encode+commit+wait wall", gpuWall)
+        report("GPU bind+encode setup", gpuSetup)
+        report("GPU commit+wait", gpuWait)
+        report("GPU command execution", gpuExecution)
+        withExtendedLifetime((source, destination)) {}
+        #endif
+    }
+
     func testRecordingThreadgroupBenchmark() throws {
         #if targetEnvironment(simulator)
         throw XCTSkip("Requires native device Metal timing and 10-bit IOSurface output")
         #else
         let pipeline = try XCTUnwrap(MetalPipeline())
         XCTAssertTrue(pipeline.runRecordingThreadgroupBenchmark())
+        #endif
+    }
+
+    func testFusedLogPackingRegression() throws {
+        #if targetEnvironment(simulator)
+        throw XCTSkip("Requires native 10-bit IOSurface output")
+        #else
+        let pipeline = try XCTUnwrap(MetalPipeline())
+        let cache = try XCTUnwrap(FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first)
+        let frozenURL = cache.appendingPathComponent("OwLens-Build67-reference.metallib")
+        guard FileManager.default.fileExists(atPath: frozenURL.path) else {
+            XCTFail("Independent Build 67 Metal library required; no same-library substitute")
+            return
+        }
+        let baseline = try XCTUnwrap(MetalPipeline(customLibraryURL: frozenURL))
+        XCTAssertFalse(pipeline.benchmarkEnableFusedLogPacking, "Experiment must default off")
+        XCTAssertFalse(baseline.benchmarkHasFusedLogPacking)
+        XCTAssertTrue(pipeline.runFusedLogPackingRegression(reference: baseline))
         #endif
     }
 

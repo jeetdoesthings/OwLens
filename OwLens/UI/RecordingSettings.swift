@@ -5,7 +5,14 @@ import Foundation
 /// The screen remains visible. Never raise brightness when enabling dimming,
 /// and don't overwrite a manual/system brightness change on restoration.
 enum CameraScreenDimming {
+    static let preferenceKey = "OwLens.ScreenDimmingEnabled.v1"
     static let brightnessCap: CGFloat = 0.15
+    static func isRememberedEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: preferenceKey)
+    }
+    static func rememberEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: preferenceKey)
+    }
     static func dimmedBrightness(from current: CGFloat) -> CGFloat {
         min(current, brightnessCap)
     }

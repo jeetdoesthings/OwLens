@@ -1061,5 +1061,135 @@ kernel void cropAndEncodeLog(
     dst.write(float4(encodeLogCurve(linear.rgb, curveType), linear.a), gid);
 }
 
+// Experimental recording fusion. The production kernels above remain independent.
+static inline half4 cropLogForPackingExperiment(
+    texture2d<float, access::sample> src,
+    texture2d<float, access::read> fullRaw,
+    constant CropParams &crop, int curveType, uint2 size, uint2 gid)
+{
+    // Match the previous RGBA16Float crop intermediate's rounding in registers.
+    float4 linear = float4(half4(sampleCrop(src, crop, size, gid)));
+    // If the RGB path bins Bayer samples, averaging can conceal a saturated
+    // sensel. Read the corresponding unbinned footprint for monitoring only.
+    if (crop.preserveClipping != 0 && crop.rawBinScale > 1 && linear.a > 0.0f) {
+        float2 p = crop.flip180 ? float2(size - 1u - gid) : float2(gid);
+        float2 scale = float2(crop.scaleX, crop.scaleY) * float(crop.rawBinScale);
+        float2 center = p * scale + float2(crop.startX, crop.startY) * float(crop.rawBinScale);
+        int2 last = int2(fullRaw.get_width(), fullRaw.get_height()) - 1;
+        int2 lo = clamp(int2(floor(center - 0.5f * scale)), int2(0), last);
+        int2 hi = clamp(int2(ceil(center + 0.5f * scale)) - 1, lo, last);
+        float peak = crop.blackLevel;
+        // Exactly aligned 2x2 footprint (the normal binned Open Gate
+        // recording path). Four explicit reads avoid two dynamic loops.
+        if (all(hi - lo == int2(1))) {
+            peak = max(max(fullRaw.read(uint2(lo)).r, fullRaw.read(uint2(hi)).r),
+                       max(fullRaw.read(uint2(hi.x, lo.y)).r, fullRaw.read(uint2(lo.x, hi.y)).r));
+        } else {
+            for (int y = lo.y; y <= hi.y; ++y) {
+                for (int x = lo.x; x <= hi.x; ++x) {
+                    peak = max(peak, fullRaw.read(uint2(x, y)).r);
+                }
+            }
+        }
+        float rawPeak = saturate((peak - crop.blackLevel) / max(crop.whiteLevel - crop.blackLevel, 1e-6f));
+        linear.a = min(linear.a, 1.0f - smoothstep(0.975f, 0.995f, rawPeak));
+    }
+    // Preserve the LOG texture's RGBA16Float write/read boundary before packing.
+    return half4(float4(encodeLogCurve(linear.rgb, curveType), linear.a));
+}
 
+kernel void cropAndPack420Experiment(
+    texture2d<float, access::sample> src [[texture(0)]],
+    texture2d<float, access::write> logDst [[texture(1)]],
+    texture2d<float, access::read> fullRaw [[texture(2)]],
+    texture2d<float, access::write> dstY [[texture(3)]],
+    texture2d<float, access::write> dstUV [[texture(4)]],
+    constant CropParams &crop [[buffer(0)]],
+    constant int &curveType [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint2 uvSize(dstUV.get_width(), dstUV.get_height());
+    if (any(gid >= uvSize)) return;
+    uint2 size(logDst.get_width(), logDst.get_height());
+    uint baseX = gid.x * 2u;
+    uint baseY = gid.y * 2u;
+    // Swift selects this kernel only for exact even-size plane layouts.
+    if (baseX + 1u >= size.x || baseY + 1u >= size.y) return;
+    uint2 p00Coord(baseX, baseY);
+    uint2 p10Coord(baseX + 1u, baseY);
+    uint2 p01Coord(baseX, baseY + 1u);
+    uint2 p11Coord(baseX + 1u, baseY + 1u);
+    half4 l00 = cropLogForPackingExperiment(src, fullRaw, crop, curveType, size, p00Coord);
+    half4 l10 = cropLogForPackingExperiment(src, fullRaw, crop, curveType, size, p10Coord);
+    half4 l01 = cropLogForPackingExperiment(src, fullRaw, crop, curveType, size, p01Coord);
+    half4 l11 = cropLogForPackingExperiment(src, fullRaw, crop, curveType, size, p11Coord);
+    logDst.write(float4(l00), p00Coord);
+    logDst.write(float4(l10), p10Coord);
+    logDst.write(float4(l01), p01Coord);
+    logDst.write(float4(l11), p11Coord);
+    float3 p00 = float3(l00.rgb);
+    float3 p10 = float3(l10.rgb);
+    float3 p01 = float3(l01.rgb);
+    float3 p11 = float3(l11.rgb);
 
+    // BT.2020 NCL Y'CbCr transport for every log RGB gamut. The
+    // coefficients describe packing, not the scene RGB primaries.
+    constexpr float3 wY = float3(0.2627f, 0.6780f, 0.0593f);
+    float y00 = dot(p00, wY);
+    float y10 = dot(p10, wY);
+    float y01 = dot(p01, wY);
+    float y11 = dot(p11, wY);
+
+    // 10-bit Video Range quantization (SMPTE / ITU standard):
+    // Y: 64 to 940 (range = 876) -> [64..940] / 65535 * 64
+    // Cb, Cr: 64 to 960 (range = 896, center = 512) -> [64..960] / 65535 * 64
+    constexpr float kScaleY = 876.0f;
+    constexpr float kOffsetY = 64.0f;
+    constexpr float kScaleC = 896.0f;
+    constexpr float kOffsetC = 512.0f;
+    constexpr float kInvChromaB = 1.0f / 1.8814f;
+    constexpr float kInvChromaR = 1.0f / 1.4746f;
+
+    float normY00 = pack10VideoRange(metal::fma(saturate(y00), kScaleY, kOffsetY));
+    float normY10 = pack10VideoRange(metal::fma(saturate(y10), kScaleY, kOffsetY));
+    float normY01 = pack10VideoRange(metal::fma(saturate(y01), kScaleY, kOffsetY));
+    float normY11 = pack10VideoRange(metal::fma(saturate(y11), kScaleY, kOffsetY));
+
+    uint dstYW = dstY.get_width();
+    uint dstYH = dstY.get_height();
+    if (baseX + 1u < dstYW && baseY + 1u < dstYH) {
+        dstY.write(float4(normY00, 0.0f, 0.0f, 1.0f), uint2(baseX, baseY));
+        dstY.write(float4(normY10, 0.0f, 0.0f, 1.0f), uint2(baseX + 1u, baseY));
+        dstY.write(float4(normY01, 0.0f, 0.0f, 1.0f), uint2(baseX, baseY + 1u));
+        dstY.write(float4(normY11, 0.0f, 0.0f, 1.0f), uint2(baseX + 1u, baseY + 1u));
+    } else {
+        if (baseX < dstYW && baseY < dstYH) {
+            dstY.write(float4(normY00, 0.0f, 0.0f, 1.0f), uint2(baseX, baseY));
+        }
+        if (baseX + 1u < dstYW && baseY < dstYH) {
+            dstY.write(float4(normY10, 0.0f, 0.0f, 1.0f), uint2(baseX + 1u, baseY));
+        }
+        if (baseX < dstYW && baseY + 1u < dstYH) {
+            dstY.write(float4(normY01, 0.0f, 0.0f, 1.0f), uint2(baseX, baseY + 1u));
+        }
+        if (baseX + 1u < dstYW && baseY + 1u < dstYH) {
+            dstY.write(float4(normY11, 0.0f, 0.0f, 1.0f), uint2(baseX + 1u, baseY + 1u));
+        }
+    }
+
+    // ITU-R BT.2020 / HEVC Type 0 horizontally left-cosited chroma sampling:
+    // Aligns chroma phase with the left luma column (x = 0, y = 0.5) to eliminate
+    // 0.5-pixel color fringing on high-contrast vertical transitions.
+    float3 avgRGB = 0.375f * (p00 + p01) + 0.125f * (p10 + p11);
+    float avgY = 0.375f * (y00 + y01) + 0.125f * (y10 + y11);
+    float cb = (avgRGB.b - avgY) * kInvChromaB;
+    float cr = (avgRGB.r - avgY) * kInvChromaR;
+
+    // Preserve log shadow chroma, including values below the black pedestal.
+    // Noise reduction belongs upstream; gating here discards signed log colour.
+
+    float normCb = pack10VideoRange(metal::fma(clamp(cb, -0.5f, 0.5f), kScaleC, kOffsetC));
+    float normCr = pack10VideoRange(metal::fma(clamp(cr, -0.5f, 0.5f), kScaleC, kOffsetC));
+
+    dstUV.write(float4(normCb, normCr, 0.0f, 1.0f), gid);
+}

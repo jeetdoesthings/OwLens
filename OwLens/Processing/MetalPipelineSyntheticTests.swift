@@ -686,6 +686,179 @@ extension MetalPipeline {
     /// Verify that restricting the demosaic dispatch does not change any
     /// output words, including the half-float alpha used by zebras. Require an
     /// independent pre-region library rather than comparing the candidate to itself.
+    /// Independent Build 67 library is mandatory. Compare packed active row bytes
+    /// and every half-float LOG component, including monitoring alpha.
+    func runFusedLogPackingRegression(reference: MetalPipeline) -> Bool {
+        guard reference !== self, benchmarkHasFusedLogPacking,
+              !reference.benchmarkHasFusedLogPacking,
+              reference.benchmarkHasCropRegion, reference.benchmarkHasDefectRegion else {
+            print("[FusedPacking] FAIL independent Build 67 library or experimental kernel unavailable")
+            return false
+        }
+        let oldEnabled = benchmarkEnableFusedLogPacking
+        defer { benchmarkEnableFusedLogPacking = oldEnabled }
+        reference.benchmarkEnableFusedLogPacking = false
+        func input(_ width: Int, _ height: Int) -> CVPixelBuffer? {
+            guard let pb = makeSyntheticBayerBuffer(width: width, height: height, background: 1024),
+                  CVPixelBufferLockBaseAddress(pb, []) == kCVReturnSuccess else { return nil }
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+            let stride = CVPixelBufferGetBytesPerRow(pb)
+            for y in 0..<height {
+                let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt16.self)
+                for x in 0..<width {
+                    row[x] = (x+y) % 31 == 0 ? 16383 : UInt16(900 + (x*131 + y*293 + (x ^ y)*17) % 15484)
+                }
+            }
+            return pb
+        }
+        func snapshot(_ pipe: MetalPipeline, _ raw: CVPixelBuffer, _ w: Int, _ h: Int,
+                      binned: Bool, flip: Bool, clipping: Bool, readback: Bool, expectFusion: Bool) -> (Double, Data?)? {
+            let sem = DispatchSemaphore(value: 0)
+            var result: (LogFrameTexture?, CVPixelBuffer?) = (nil, nil)
+            pipe.process(raw, encodeWidth: w, encodeHeight: h, encodeAsBGRA: true,
+                         flip180: flip, preferBinnedRAW: binned, preserveClipping: clipping) { frame, pb in
+                result = (frame, pb)
+                sem.signal()
+            }
+            guard sem.wait(timeout: .now() + 10) == .success, let log = result.0, let pb = result.1 else { return nil }
+            guard pipe.benchmarkUsedFusedLogPacking == expectFusion else {
+                print("[FusedPacking] FAIL unexpected dispatch: expected fusion=\(expectFusion)")
+                return nil
+            }
+            let ms = pipe.benchmarkGPUTimeMs
+            guard ms.isFinite, ms > 0 else { return nil }
+            guard readback else { return (ms, nil) }
+            guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
+            var data = Data()
+            if CVPixelBufferIsPlanar(pb) {
+                for plane in 0..<CVPixelBufferGetPlaneCount(pb) {
+                    guard let address = CVPixelBufferGetBaseAddressOfPlane(pb, plane) else {
+                        CVPixelBufferUnlockBaseAddress(pb, .readOnly); return nil
+                    }
+                    let row = CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
+                    let bytes = CVPixelBufferGetWidthOfPlane(pb, plane) * (plane == 0 ? 2 : 4)
+                    guard row >= bytes else { CVPixelBufferUnlockBaseAddress(pb, .readOnly); return nil }
+                    for y in 0..<CVPixelBufferGetHeightOfPlane(pb, plane) {
+                        data.append(address.advanced(by: row*y).assumingMemoryBound(to: UInt8.self), count: bytes)
+                    }
+                }
+            } else if let address = CVPixelBufferGetBaseAddress(pb) {
+                let row = CVPixelBufferGetBytesPerRow(pb), bytes = w * 4
+                guard row >= bytes else { CVPixelBufferUnlockBaseAddress(pb, .readOnly); return nil }
+                for y in 0..<h { data.append(address.advanced(by: row*y).assumingMemoryBound(to: UInt8.self), count: bytes) }
+            } else { CVPixelBufferUnlockBaseAddress(pb, .readOnly); return nil }
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+            desc.storageMode = .shared
+            guard let staging = pipe.device.makeTexture(descriptor: desc), let cb = pipe.commandQueue.makeCommandBuffer(),
+                  let blit = cb.makeBlitCommandEncoder() else { return nil }
+            blit.copy(from: log.texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: w, height: h, depth: 1), to: staging, destinationSlice: 0,
+                      destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            guard cb.status == .completed else { return nil }
+            var half = Data(count: w*h*8)
+            half.withUnsafeMutableBytes { ptr in
+                staging.getBytes(ptr.baseAddress!, bytesPerRow: w*8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            }
+            data.append(half)
+            return (ms, data)
+        }
+        func configure(_ pipe: MetalPipeline, curve: LogCurveType, pattern: Int32, zoom: Float, denoise: Float, gain: Bool, is422: Bool) -> Bool {
+            pipe.thermalState = .nominal; pipe.processingQuality = .recordQuality
+            pipe.curveType = curve; pipe.use422Encoding = is422
+            pipe.bayerPattern = pattern; pipe.blackLevel = 1024/65535; pipe.whiteLevel = 16383/65535
+            pipe.zoomFactor = zoom; pipe.denoiseStrength = denoise; pipe.greenBalance = 1.01
+            pipe.wbParams = WhiteBalanceParams(gains: SIMD3(1.27, 1, 0.86), colorMatrix: .init(SIMD3(0.91,0.03,-0.02), SIMD3(0.15,1.04,0.07), SIMD3(-0.04,-0.07,0.95)))
+            pipe.lscParams = LSCParams(radialR: 0.31, radialG: 0.2, radialB: 0.28, radial4R: 0.07, radial4G: 0.01, radial4B: 0.04, azimuthR: 0.02, azimuthG: 0, azimuthB: 0.01, outputScale: 0.91)
+            let map = gain ? DNGGainMap(width: 2, height: 2, rgbaGains: (0..<16).map { 1 + Float($0)*0.027 }, uvScaleX: 0.98, uvScaleY: 0.99, uvOffsetX: 0.01, uvOffsetY: 0, cacheID: "crop-regression", summary: "synthetic") : nil
+            if gain {
+                guard pipe.updateGainMap(map) else { return false }
+                pipe.lscParams.useGainMap = 1
+                pipe.lscParams.gainMapScaleOffset = SIMD4(0.98,0.99,0.01,0)
+            } else { _ = pipe.updateGainMap(nil) }
+            return true
+        }
+        guard let small = input(512, 384) else { return false }
+        var comparisons = 0
+        var fallbackComparisons = 0
+        for curve in [LogCurveType.appleLog2, .sLog3Cine, .linear] {
+            for pattern: Int32 in 0...3 {
+                for variant in 0..<8 {
+                    let zoom: Float = variant == 1 ? 1.31 : (variant == 2 ? 2 : 1)
+                    let w = variant == 5 ? 512 : (variant == 2 ? 254 : 256)
+                    let h = variant == 5 ? 384 : ((variant == 1 || variant == 4) ? 192 : 144)
+                    let binned = variant == 3 || variant == 4
+                    let flip = (Int(pattern) + variant) % 2 == 1
+                    let clip = variant != 1
+                    let gain = variant % 2 == 1
+                    let denoise: Float = variant == 2 ? 0 : 1
+                    let is422 = variant == 6
+                    let enable = variant != 7
+                    let expect = enable && !is422 && curve != .linear
+                    guard configure(reference, curve: curve, pattern: pattern, zoom: zoom,
+                                    denoise: denoise, gain: gain, is422: is422),
+                          let baseline = snapshot(reference, small, w, h, binned: binned,
+                              flip: flip, clipping: clip, readback: true, expectFusion: false)?.1,
+                          configure(self, curve: curve, pattern: pattern, zoom: zoom,
+                                    denoise: denoise, gain: gain, is422: is422) else { return false }
+                    benchmarkEnableFusedLogPacking = enable
+                    guard let candidate = snapshot(self, small, w, h, binned: binned,
+                              flip: flip, clipping: clip, readback: true, expectFusion: expect)?.1,
+                          candidate == baseline else {
+                        print("[FusedPacking] PIXEL MISMATCH curve=\(curve) CFA=\(pattern) variant=\(variant)")
+                        return false
+                    }
+                    if expect { comparisons += 1 } else { fallbackComparisons += 1 }
+                }
+            }
+        }
+        trimMemory()
+        reference.trimMemory()
+        guard let full = input(4032, 3024) else { return false }
+        // Real output geometries: native 4:3, binned 4:3, wide crop, and fractional zoom.
+        for (w, h, zoom, bin) in [(4032,3024,Float(1),false), (2016,1512,Float(1),true),
+                                 (1920,1080,Float(1),false), (2016,1512,Float(1.5),false)] {
+            guard configure(reference, curve: .sLog3Cine, pattern: 0, zoom: zoom,
+                            denoise: 1, gain: true, is422: false),
+                  let baseline = snapshot(reference, full, w, h, binned: bin,
+                      flip: true, clipping: true, readback: true, expectFusion: false)?.1,
+                  configure(self, curve: .sLog3Cine, pattern: 0, zoom: zoom,
+                            denoise: 1, gain: true, is422: false) else { return false }
+            benchmarkEnableFusedLogPacking = true
+            guard let candidate = snapshot(self, full, w, h, binned: bin,
+                      flip: true, clipping: true, readback: true, expectFusion: true)?.1,
+                  baseline == candidate else {
+                print("[FusedPacking] PIXEL MISMATCH real output \(w)x\(h)")
+                return false
+            }
+            comparisons += 1
+            // Interleave same-library unfused and fused paths to isolate this change;
+            // independent library byte comparisons above prevent self-reference.
+            var timings = [[Double](), [Double]()]
+            for round in 0..<8 {
+                for offset in 0..<2 {
+                    let i = (round + offset) % 2
+                    benchmarkEnableFusedLogPacking = i == 1
+                    guard let sample = snapshot(self, full, w, h, binned: bin, flip: true,
+                        clipping: true, readback: false, expectFusion: i == 1)?.0 else { return false }
+                    timings[i].append(sample)
+                }
+            }
+            let medians = timings.map { values -> Double in
+                let ordered = values.sorted()
+                return (ordered[3] + ordered[4]) / 2
+            }
+            print("[FusedPacking] \(device.name) \(w)x\(h) zoom=\(zoom) binned=\(bin) unfused_ms=\(medians[0]) fused_ms=\(medians[1]) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) pixels=exact")
+            trimMemory()
+            reference.trimMemory()
+        }
+        print("[FusedPacking] PASS fused=\(comparisons) fallback=\(fallbackComparisons) complete packed + RGBA16Float comparisons")
+        return comparisons == 52 && fallbackComparisons == 48
+    }
+
     func runCropRegionRegression(referencePipeline: MetalPipeline? = nil) -> Bool {
         guard benchmarkHasCropRegion, benchmarkHasDefectRegion,
               let reference = referencePipeline, reference !== self,
