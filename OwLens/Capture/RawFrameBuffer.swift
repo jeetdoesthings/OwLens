@@ -110,3 +110,46 @@ final class RawFrameBuffer {
         }
     }
 }
+
+#if DEBUG
+/// Caller serializes access. Bounded storage even during long recordings.
+/// Percentiles are upper bin edges in milliseconds, overflow uses actual max.
+struct StageTimings {
+    private struct Distribution {
+        var bins = [Int](repeating: 0, count: 4097)
+        var count = 0
+        var maximum = 0.0
+
+        mutating func add(_ ms: Double) {
+            bins[Int(min(4096, ceil(ms * 8)))] += 1
+            count += 1
+            maximum = max(maximum, ms)
+        }
+
+        func percentile(_ fraction: Double) -> Double {
+            var remaining = Int(ceil(Double(count) * fraction))
+            for (index, n) in bins.enumerated() {
+                remaining -= n
+                if remaining <= 0 { return index == 4096 ? maximum : min(maximum, Double(index) / 8) }
+            }
+            return maximum
+        }
+    }
+    private var stages: [String: Distribution] = [:]
+    mutating func add(_ stage: String, _ ms: Double) {
+        guard ms.isFinite, ms >= 0 else { return }
+        stages[stage, default: Distribution()].add(ms)
+    }
+    var report: [String: String] {
+        var result = [String: String]()
+        for (name, d) in stages {
+            result[name + "Count"] = String(d.count)
+            result[name + "P50Ms"] = String(d.percentile(0.5))
+            result[name + "P95Ms"] = String(d.percentile(0.95))
+            result[name + "P99Ms"] = String(d.percentile(0.99))
+            result[name + "MaxMs"] = String(d.maximum)
+        }
+        return result
+    }
+}
+#endif

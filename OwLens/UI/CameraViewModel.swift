@@ -450,10 +450,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         }
     }
     @Published var droppedFrames: Int = 0
-    // Diagnostics are not displayed by the HUD. Retain their values
-    // without invalidating every SwiftUI subscriber at telemetry frequency.
-    var averageFrameTimeMs: Double = 0.0
-    var cfaLabel: String = "—"
+    @Published private(set) var recordingFPSLabel: String?
 
     /// Runtime device probe (set once at setup).
     @Published private(set) var capabilities: DeviceCapabilities?
@@ -2034,6 +2031,23 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
     }
 
+    #if DEBUG
+    func configureRecordingBenchmark(_ args: [String]) {
+        guard args.contains("-OwLensLiveCopyTest"), !isRecording else { return }
+        selectedSaveDestination = .files
+        filesFolderBookmark = nil
+        selectedCodec = .hevc
+        selectedFormat = args.contains("-OwLensTestHD") ? .hd169 : .openGate
+        selectedCurve = args.contains("-OwLensTestAppleLog") ? .appleLog2 : .sLog3Cine
+        selectedFPS = .fps24
+        selectedBitrate = .mbps100
+        resetZoom()
+        isoValue = min(isoRange.upperBound, max(isoRange.lowerBound, 100))
+        shutterValue = 180
+        applyManualExposureAndWB()
+    }
+    #endif
+
     /// Push ISO / shutter / WB to hardware asynchronously off the main thread.
     func applyManualExposureAndWB() {
         captureController.setManualExposure(iso: isoValue, shutterAngle: shutterValue)
@@ -2620,6 +2634,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             recordingStartTime = recordingDate
             lastRecordingProgressTime = CACurrentMediaTime()
             lastRecordedDuration = 0
+            recordingFPSLabel = nil
             recordingDuration = "00:00"
             activePanel = nil
 
@@ -2720,11 +2735,14 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             let mean = gpuMilliseconds / Double(max(1, gpuFrameCount))
             var stats = [
                 "gpuFrames": String(gpuFrameCount), "gpuFailures": String(gpuFrameFailures),
+                // Preserve legacy keys for old report readers. These include queue time.
                 "gpuMsMean": String(mean), "gpuMsMax": String(gpuMaxMilliseconds),
+                "submissionWallMsMean": String(mean), "submissionWallMsMax": String(gpuMaxMilliseconds),
                 "writerQueueDrops": String(writerQueueDrops),
                 "audioQueueOverflows": String(audioQueueOverflows)
             ]
             #if DEBUG
+            stats.merge(metalPipeline?.timingReport ?? [:]) { old, _ in old }
             stats["packingMethods"] = metalPipeline?.livePackingSummary ?? ""
             #endif
             return stats
@@ -3248,7 +3266,8 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
 
     private func updateRecordingDuration() {
         guard isRecording, recordingStartTime != nil else { return }
-        let elapsed = videoWriter.recordedDuration
+        let progress = videoWriter.recordingProgress
+        let elapsed = progress.duration
         let now = CACurrentMediaTime()
         if elapsed > lastRecordedDuration {
             lastRecordedDuration = elapsed
@@ -3261,7 +3280,11 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         let minutes = Int(elapsed) / 60
         let seconds = Int(elapsed) % 60
         let durationText = String(format: "%02d:%02d", minutes, seconds)
-        if recordingDuration != durationText { recordingDuration = durationText }
+        if recordingDuration != durationText {
+            recordingDuration = durationText
+            let label = progress.uniqueFPS.map { String(format: "%.1f FPS", $0) }
+            if recordingFPSLabel != label { recordingFPSLabel = label }
+        }
 
         // Storage countdown & auto-stop check
         updateStorageEstimate()
@@ -3310,7 +3333,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         if let url = recordingStorageURL {
             let fileBytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
             // MOV writes can be buffered; reserve at least the nominal written rate.
-            recordedBytes = max(fileBytes, Int64(videoWriter.recordedDuration * bytesPerSec))
+            recordedBytes = max(fileBytes, Int64(videoWriter.recordingProgress.duration * bytesPerSec))
         } else {
             recordedBytes = 0
         }
@@ -3631,20 +3654,14 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         }
         guard updateHUD else { return }
         let drops = frameBuffer.droppedCount
-        let cfaNames = ["RGGB", "GRBG", "GBRG", "BGGR"]
-        let cfa = Int(frameData.cfaPattern)
-        let cfaName = cfaNames.indices.contains(cfa) ? cfaNames[cfa] : "?\(cfa)"
         let kelvin = frameData.kelvin
         let tint = frameData.tint
         let gains = SendableBox(value: frameData.whiteBalanceGains)
-        let average = metalPipeline?.averageFrameTimeMs ?? 0
         Task { @MainActor [weak self] in
             guard let self, self.isAppActive else { return }
             self.syncLiveAutoValues(kelvin: kelvin, tint: tint, gains: gains.value)
             guard !self.isHUDHidden else { return }
-            if self.cfaLabel != cfaName { self.cfaLabel = cfaName }
             if self.droppedFrames != drops { self.droppedFrames = drops }
-            if abs(self.averageFrameTimeMs - average) >= 0.1 { self.averageFrameTimeMs = average }
         }
     }
 

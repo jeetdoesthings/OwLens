@@ -208,9 +208,16 @@ struct ControlsView: View {
                         Text("REC")
                             .font(.appFont(.bold, size: 10))
                             .foregroundColor(OwLensTheme.recordingRed)
-                        Text(viewModel.recordingDuration)
-                            .font(.appMono(.bold, size: 12))
-                            .foregroundColor(.white)
+                        VStack(spacing: 0) {
+                            Text(viewModel.recordingDuration)
+                                .font(.appMono(.bold, size: 12))
+                                .foregroundColor(.white)
+                            Text(viewModel.recordingFPSLabel ?? "––.– FPS")
+                                .font(.appMono(.semiBold, size: 8))
+                                .foregroundColor(OwLensTheme.textSecondary)
+                                .accessibilityLabel("Average unique frames per second")
+                                .accessibilityValue(viewModel.recordingFPSLabel ?? "Measuring")
+                        }
                     }
 
                     Rectangle()

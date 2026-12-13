@@ -96,10 +96,22 @@ final class VideoWriter: @unchecked Sendable {
         return isRecording && (videoInput?.isReadyForMoreMediaData ?? false)
     }
 
-    var recordedDuration: Double {
+    struct RecordingProgress {
+        let duration: Double
+        let uniqueFrames: Int64
+
+        // Cumulative fresh frames per timeline second. Suppress startup jitter.
+        var uniqueFPS: Double? {
+            guard duration >= 1, duration.isFinite else { return nil }
+            return Double(uniqueFrames) / duration
+        }
+    }
+
+    var recordingProgress: RecordingProgress {
         lock.lock()
         defer { lock.unlock() }
-        return hasStartedSession ? Double(frameCount) / targetFPS : 0
+        return RecordingProgress(duration: hasStartedSession ? Double(frameCount) / targetFPS : 0,
+                                 uniqueFrames: realFrameCount)
     }
 
     func recordingPerformanceSummary() -> [String: String] {

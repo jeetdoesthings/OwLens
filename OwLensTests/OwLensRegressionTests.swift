@@ -1,3 +1,4 @@
+import CryptoKit
 import AVFoundation
 import CoreVideo
 import Metal
@@ -7,6 +8,32 @@ import simd
 @testable import OwLens
 
 final class OwLensRegressionTests: XCTestCase {
+    func testRecordingProgressExcludesHolds() {
+        typealias Progress = VideoWriter.RecordingProgress
+        XCTAssertNil(Progress(duration: 0, uniqueFrames: 0).uniqueFPS)
+        XCTAssertNil(Progress(duration: 0.5, uniqueFrames: 9).uniqueFPS)
+        XCTAssertEqual(Progress(duration: 1, uniqueFrames: 7).uniqueFPS, 7)
+        XCTAssertEqual(Progress(duration: 20.375, uniqueFrames: 367).uniqueFPS ?? 0, 18.01227, accuracy: 0.00001)
+        XCTAssertEqual(Progress(duration: 10, uniqueFrames: 240).uniqueFPS, 24)
+    }
+
+    #if DEBUG
+    func testBoundedStageTimingReport() {
+        var timings = StageTimings()
+        for n in 1...100 { timings.add("copy", Double(n)) }
+        for invalid in [Double.nan, .infinity, -1] { timings.add("copy", invalid) }
+        timings.add("stall", 1234)
+        let report = timings.report
+        XCTAssertEqual(report["copyCount"], "100")
+        XCTAssertEqual(report["copyP50Ms"], "50.0")
+        XCTAssertEqual(report["copyP95Ms"], "95.0")
+        XCTAssertEqual(report["copyP99Ms"], "99.0")
+        XCTAssertEqual(report["copyMaxMs"], "100.0")
+        XCTAssertEqual(report["stallP99Ms"], "1234.0")
+        XCTAssertTrue(StageTimings().report.isEmpty)
+    }
+    #endif
+
     func testRecordingRAWPolicyIsThermallyInvariant() {
         for preferBinning in [false, true] {
             for zoom: Float in [1, 1.5] {
@@ -727,8 +754,16 @@ final class OwLensRegressionTests: XCTestCase {
         #if targetEnvironment(simulator)
         throw XCTSkip("Requires native IOSurface Metal blit timing")
         #else
+        for width in [4032, 4224] {
+            try autoreleasepool { try benchmarkRAWCopy(width: width) }
+        }
+        #endif
+    }
+
+    #if !targetEnvironment(simulator)
+    private func benchmarkRAWCopy(width: Int) throws {
         enum CopyError: Error { case lockFailed, invalidStride, incorrectBytes, blitFailed }
-        let width = 4032, height = 3024
+        let height = 3024
         let visibleRowBytes = width * MemoryLayout<UInt16>.stride
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let queue = try XCTUnwrap(device.makeCommandQueue())
@@ -882,7 +917,7 @@ final class OwLensRegressionTests: XCTestCase {
             let mid = sorted.count / 2
             let median = sorted.count % 2 == 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
             let p95 = sorted[max(0, Int(ceil(Double(sorted.count) * 0.95)) - 1)]
-            print(String(format: "[RAWCopy] %@ n=%d median_ms=%.3f p95_ms=%.3f", label, sorted.count, median, p95))
+            print(String(format: "[RAWCopy] %@ n=%d median_ms=%.3f p95_ms=%.3f p99_ms=%.3f max_ms=%.3f", label, sorted.count, median, p95, sorted[Int(ceil(Double(sorted.count) * 0.99)) - 1], sorted.last!))
         }
         XCTAssertEqual(cpuWall.count, rounds)
         XCTAssertEqual(gpuWall.count, rounds)
@@ -894,8 +929,8 @@ final class OwLensRegressionTests: XCTestCase {
         report("GPU commit+wait", gpuWait)
         report("GPU command execution", gpuExecution)
         withExtendedLifetime((source, destination)) {}
-        #endif
     }
+    #endif
 
     func testRecordingThreadgroupBenchmark() throws {
         #if targetEnvironment(simulator)
@@ -916,6 +951,10 @@ final class OwLensRegressionTests: XCTestCase {
         guard FileManager.default.fileExists(atPath: frozenURL.path) else {
             XCTFail("Independent Build 67 Metal library required; no same-library substitute")
             return
+        }
+        let digest = SHA256.hash(data: try Data(contentsOf: frozenURL)).map { String(format: "%02x", $0) }.joined()
+        guard digest == "526691fbc63dbc08a14a627f6239a49cf6deab4527e53b8b1fd749d26c4f7711" else {
+            return XCTFail("Expected published Build 67 release metallib, received \(digest)")
         }
         let baseline = try XCTUnwrap(MetalPipeline(customLibraryURL: frozenURL))
         XCTAssertFalse(pipeline.benchmarkEnableFusedLogPacking, "Experiment must default off")

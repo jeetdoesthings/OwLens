@@ -1095,7 +1095,15 @@ static inline half4 cropLogForPackingExperiment(
         linear.a = min(linear.a, 1.0f - smoothstep(0.975f, 0.995f, rawPeak));
     }
     // Preserve the LOG texture's RGBA16Float write/read boundary before packing.
+#ifdef OWLENS_MAC_TEXTURE_RTZ
+    float4 encoded = float4(encodeLogCurve(linear.rgb, curveType), linear.a);
+    // Offline experiment only. Match truncating half-float texture writes.
+    half4 rounded = half4(encoded);
+    ushort4 bits = as_type<ushort4>(rounded);
+    return as_type<half4>(select(bits, bits - ushort4(1), abs(float4(rounded)) > abs(encoded)));
+#else
     return half4(float4(encodeLogCurve(linear.rgb, curveType), linear.a));
+#endif
 }
 
 kernel void cropAndPack420Experiment(

@@ -165,7 +165,12 @@ final class MetalPipeline: @unchecked Sendable {
     var benchmarkEnableFusedLogPacking = ProcessInfo.processInfo.arguments.contains("-OwLensFusedLogPacking")
     private let combinedExperiment = ProcessInfo.processInfo.arguments.contains("-OwLensCombinedExperiment")
     private let livePackingCounts = OSAllocatedUnfairLock(initialState: [String: Int]())
-    func resetLivePackingCounts() { livePackingCounts.withLock { $0.removeAll(keepingCapacity: true) } }
+    private let liveTiming = OSAllocatedUnfairLock(initialState: StageTimings())
+    var timingReport: [String: String] { liveTiming.withLock { $0.report } }
+    func resetLivePackingCounts() {
+        livePackingCounts.withLock { $0.removeAll(keepingCapacity: true) }
+        liveTiming.withLock { $0 = StageTimings() }
+    }
     var livePackingSummary: String { livePackingCounts.withLock { counts in counts.keys.sorted().map { "\($0)=\(counts[$0, default: 0])" }.joined(separator: ",") } }
     static func selectiveFusionEligible(machine: String, sceneWidth: Int, sceneHeight: Int, width: Int, height: Int, crop: CropParams, curve: LogCurveType, is422: Bool) -> Bool {
         guard machine == "iPhone13,3", !is422,
@@ -188,7 +193,9 @@ final class MetalPipeline: @unchecked Sendable {
     var benchmarkThreadgroup: MTLSize?
     var benchmarkFusedThreadgroup: MTLSize?
     private let alignedCropPipeline: MTLComputePipelineState?
-    var benchmarkEnableAlignedCrop = false
+    private let alignedDisabled = OSAllocatedUnfairLock(initialState: false)
+    var benchmarkEnableAlignedCrop = ProcessInfo.processInfo.arguments.contains("-OwLensTestAlignedCrop")
+        && DeviceCapabilities.hardwareMachineIdentifier() == "iPhone13,3"
     private(set) var benchmarkUsedAlignedCrop = false
     var benchmarkDisableCropRegion = false
     var benchmarkDisableDefectRegion = false
@@ -198,6 +205,26 @@ final class MetalPipeline: @unchecked Sendable {
     private let benchmarkGPUTime = OSAllocatedUnfairLock(initialState: Double(0))
     var benchmarkGPUTimeMs: Double { benchmarkGPUTime.withLock { $0 } }
     #endif
+    // Only accessed on the serial submission queue, like the texture pools.
+    // Cache immutable descriptions, never the camera or encoder IOSurfaces.
+    private var rawDescriptor: MTLTextureDescriptor?
+    private var yDescriptor: MTLTextureDescriptor?
+    private var uvDescriptor: MTLTextureDescriptor?
+    private var bgraDescriptor: MTLTextureDescriptor?
+
+    private static func surfaceDescriptor(_ slot: inout MTLTextureDescriptor?,
+                                          _ format: MTLPixelFormat, _ width: Int, _ height: Int,
+                                          _ usage: MTLTextureUsage) -> MTLTextureDescriptor {
+        if let cached = slot, cached.width == width, cached.height == height,
+           cached.pixelFormat == format, cached.usage == usage { return cached }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: format, width: width, height: height, mipmapped: false)
+        descriptor.usage = usage
+        descriptor.storageMode = .shared
+        slot = descriptor
+        return descriptor
+    }
+
     private var textureCache: CVMetalTextureCache?
 
     // ── Texture pool (avoids per-frame allocation, triple-buffered for concurrent in-flight frames) ──
@@ -229,65 +256,6 @@ final class MetalPipeline: @unchecked Sendable {
     private var pixelBufferPoolW: Int = 0
     private var pixelBufferPoolH: Int = 0
     private var pixelBufferPoolFormat: OSType = 0
-
-    // ── Frame timing & moving-average telemetry ──
-    private let timingLock = OSAllocatedUnfairLock()
-    private var rollingFrameTimes: [Double] = Array(repeating: 0.0, count: 30)
-    private var rollingIndex = 0
-    private var rollingCount = 0
-    private var rollingSum: Double = 0.0
-    private let rollingWindowSize = 30
-    private var totalFramesProcessed: Int64 = 0
-    private var lastRollingLogTime: CFTimeInterval = 0
-    private var latestFrameTime: Double = 0.0
-    private var averageFrameTime: Double = 0.0
-    var latestFrameTimeMs: Double { timingLock.withLock { latestFrameTime } }
-    var averageFrameTimeMs: Double { timingLock.withLock { averageFrameTime } }
-
-    private func recordFrameTime(_ ms: Double, isRecording: Bool, width: Int, height: Int) {
-        let (avg, minMs, maxMs, shouldLog): (Double, Double, Double, Bool) = timingLock.withLock {
-            totalFramesProcessed += 1
-            latestFrameTime = ms
-            if rollingCount < rollingWindowSize {
-                rollingFrameTimes[rollingIndex] = ms
-                rollingSum += ms
-                rollingCount += 1
-                rollingIndex = (rollingIndex + 1) % rollingWindowSize
-            } else {
-                rollingSum -= rollingFrameTimes[rollingIndex]
-                rollingFrameTimes[rollingIndex] = ms
-                rollingSum += ms
-                rollingIndex = (rollingIndex + 1) % rollingWindowSize
-            }
-
-            let avg = rollingSum / Double(rollingCount)
-            averageFrameTime = avg
-
-            let now = CACurrentMediaTime()
-            let log = (now - lastRollingLogTime >= 1.0 || (totalFramesProcessed <= 30 && totalFramesProcessed % 10 == 0))
-            var minVal = ms
-            var maxVal = ms
-            if log {
-                lastRollingLogTime = now
-                minVal = rollingFrameTimes[0..<rollingCount].min() ?? ms
-                maxVal = rollingFrameTimes[0..<rollingCount].max() ?? ms
-            }
-            return (avg, minVal, maxVal, log)
-        }
-
-        if shouldLog {
-            let effectiveFPS = avg > 0 ? (1000.0 / avg) : 0.0
-            let headroom30 = 33.33 - avg
-            let headroom60 = 16.67 - avg
-            let status60 = headroom60 >= 0 ? "FEASIBLE" : "EXCEEDS BUDGET"
-
-            print(String(
-                format: "[MetalPipeline] ⏱ Avg Frame Time (30f): %.2f ms (min: %.2f, max: %.2f) | GPU: ~%.1f fps | 30fps margin: %+.1f ms | 60fps (16.67ms): %+.1f ms [%@] | Mode: %@",
-                avg, minMs, maxMs, effectiveFPS, headroom30, headroom60, status60,
-                isRecording ? "REC (\(width)x\(height))" : "VIEW (\(width)x\(height))"
-            ))
-        }
-    }
 
     var curveType: LogCurveType = .sLog3Cine
     /// Unused. Retained only so `FusedParams` keeps a stable memory layout. The log OETFs
@@ -684,16 +652,8 @@ final class MetalPipeline: @unchecked Sendable {
 
             if let unmanaged = CVPixelBufferGetIOSurface(pb) {
                 let ioSurface = unmanaged.takeUnretainedValue()
-                let descY = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .r16Unorm, width: yW, height: yH, mipmapped: false)
-                descY.usage = [.shaderWrite]
-                descY.storageMode = .shared
-
-                let descUV = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .rg16Unorm, width: uvW, height: uvH, mipmapped: false)
-                descUV.usage = [.shaderWrite]
-                descUV.storageMode = .shared
-
+                let descY = Self.surfaceDescriptor(&yDescriptor, .r16Unorm, yW, yH, .shaderWrite)
+                let descUV = Self.surfaceDescriptor(&uvDescriptor, .rg16Unorm, uvW, uvH, .shaderWrite)
                 if let yTex = device.makeTexture(descriptor: descY, iosurface: ioSurface, plane: 0),
                    let uvTex = device.makeTexture(descriptor: descUV, iosurface: ioSurface, plane: 1),
                    let enc = cb.makeComputeCommandEncoder() {
@@ -749,10 +709,7 @@ final class MetalPipeline: @unchecked Sendable {
             }
             if let unmanaged = CVPixelBufferGetIOSurface(pb) {
                 let ioSurface = unmanaged.takeUnretainedValue()
-                let desc = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .bgra8Unorm, width: encodeWidth, height: encodeHeight, mipmapped: false)
-                desc.usage = [.shaderWrite]
-                desc.storageMode = .shared
+                let desc = Self.surfaceDescriptor(&bgraDescriptor, .bgra8Unorm, encodeWidth, encodeHeight, .shaderWrite)
                 if let bgraTex = device.makeTexture(descriptor: desc, iosurface: ioSurface, plane: 0),
                    let enc = cb.makeComputeCommandEncoder() {
                     enc.setComputePipelineState(convertFormatPipeline)
@@ -797,16 +754,8 @@ final class MetalPipeline: @unchecked Sendable {
 
             if let unmanaged = CVPixelBufferGetIOSurface(pb) {
                 let ioSurface = unmanaged.takeUnretainedValue()
-                let descY = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .r16Unorm, width: yW, height: yH, mipmapped: false)
-                descY.usage = [.shaderWrite]
-                descY.storageMode = .shared
-
-                let descUV = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .rg16Unorm, width: uvW, height: uvH, mipmapped: false)
-                descUV.usage = [.shaderWrite]
-                descUV.storageMode = .shared
-
+                let descY = Self.surfaceDescriptor(&yDescriptor, .r16Unorm, yW, yH, .shaderWrite)
+                let descUV = Self.surfaceDescriptor(&uvDescriptor, .rg16Unorm, uvW, uvH, .shaderWrite)
                 if let yTex = device.makeTexture(descriptor: descY, iosurface: ioSurface, plane: 0),
                    let uvTex = device.makeTexture(descriptor: descUV, iosurface: ioSurface, plane: 1),
                    let enc = cb.makeComputeCommandEncoder() {
@@ -910,14 +859,8 @@ final class MetalPipeline: @unchecked Sendable {
 
         if let unmanaged = CVPixelBufferGetIOSurface(pb) {
             let ioSurface = unmanaged.takeUnretainedValue()
-            let descY = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .r16Unorm, width: width, height: height, mipmapped: false)
-            descY.usage = [.shaderWrite]
-            descY.storageMode = .shared
-            let descUV = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rg16Unorm, width: width / 2, height: height / 2, mipmapped: false)
-            descUV.usage = [.shaderWrite]
-            descUV.storageMode = .shared
+            let descY = Self.surfaceDescriptor(&yDescriptor, .r16Unorm, width, height, .shaderWrite)
+            let descUV = Self.surfaceDescriptor(&uvDescriptor, .rg16Unorm, width / 2, height / 2, .shaderWrite)
             if let y = device.makeTexture(descriptor: descY, iosurface: ioSurface, plane: 0),
                let uv = device.makeTexture(descriptor: descUV, iosurface: ioSurface, plane: 1),
                encode(y: y, uv: uv) {
@@ -951,8 +894,8 @@ final class MetalPipeline: @unchecked Sendable {
                  preferBinnedRAW: Bool = false,
                  preserveClipping: Bool = false,
                  completion: @escaping (LogFrameTexture?, CVPixelBuffer?) -> Void) {
-        let t0 = CACurrentMediaTime()
         #if DEBUG
+        let t0 = CACurrentMediaTime()
         benchmarkUsedDefectRegion = false
         benchmarkUsedFusedLogPacking = false
         benchmarkUsedAlignedCrop = false
@@ -1126,7 +1069,10 @@ final class MetalPipeline: @unchecked Sendable {
             var selectedLogPipeline = logEncodePipeline
             var selectedLogThreads = logEncodeThreads
             #if DEBUG
-            if benchmarkEnableAlignedCrop, encodeAsBGRA, let aligned = alignedCropPipeline,
+            if benchmarkEnableAlignedCrop, encodeAsBGRA, !use422Encoding,
+               frameCurve == .appleLog2 || frameCurve == .sLog3Cine,
+               encodeWidth == 2016, encodeHeight == 1512,
+               !alignedDisabled.withLock({ $0 }), let aligned = alignedCropPipeline,
                crop.rawBinScale == 1, crop.scaleX == 2, crop.scaleY == 2,
                crop.startX == 1, crop.startY == 1,
                fusedOut.width == encodeWidth * 2, fusedOut.height == encodeHeight * 2 {
@@ -1164,6 +1110,7 @@ final class MetalPipeline: @unchecked Sendable {
         let rawLifetime = SendableBox(value: (pixelBuffer, raw.wrapper))
         let completionBox = SendableBox(value: completion)
         #if DEBUG
+        let usedAligned = benchmarkUsedAlignedCrop
         let usedFusedPackingInFrame = benchmarkUsedFusedLogPacking
         #endif
         commandBuffer.addCompletedHandler { [weak self] cb in
@@ -1171,16 +1118,21 @@ final class MetalPipeline: @unchecked Sendable {
                 withExtendedLifetime(rawLifetime) {}
                 withExtendedLifetime(retainedTexturesBox) {}
             }
-            let dtMs = (CACurrentMediaTime() - t0) * 1000.0
             #if DEBUG
+            let dtMs = (CACurrentMediaTime() - t0) * 1000.0
             let gpuMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000
             self?.benchmarkGPUTime.withLock { $0 = gpuMs }
             if encodeAsBGRA {
-                let key = usedFusedPackingInFrame ? (cb.status == .completed ? "fused" : "fusedFailed") : (cb.status == .completed ? "baseline" : "baselineFailed")
+                let method = usedFusedPackingInFrame ? "fused" : (usedAligned ? "aligned" : "baseline")
+                let key = cb.status == .completed ? method : method + "Failed"
+                if usedAligned && cb.status != .completed { self?.alignedDisabled.withLock { $0 = true } }
+                self?.liveTiming.withLock {
+                    $0.add("processingWall", dtMs)
+                    if cb.gpuStartTime > 0 && gpuMs > 0 { $0.add("gpuExecution", gpuMs) }
+                }
                 self?.livePackingCounts.withLock { $0[key, default: 0] += 1 }
             }
             #endif
-            self?.recordFrameTime(dtMs, isRecording: encodeAsBGRA, width: encodeWidth, height: encodeHeight)
             if let error = cb.error {
                 print("[MetalPipeline] ERROR: Command buffer failed: \(error.localizedDescription)")
             }
@@ -1391,14 +1343,7 @@ final class MetalPipeline: @unchecked Sendable {
         // 1. Direct zero-copy IOSurface binding (instantaneous, bypasses CVMetalTextureCache overhead)
         if let unmanaged = CVPixelBufferGetIOSurface(pixelBuffer) {
             let ioSurface = unmanaged.takeUnretainedValue()
-            let desc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .r16Unorm,
-                width: width,
-                height: height,
-                mipmapped: false
-            )
-            desc.usage = [.shaderRead]
-            desc.storageMode = .shared
+            let desc = Self.surfaceDescriptor(&rawDescriptor, .r16Unorm, width, height, .shaderRead)
             if let tex = device.makeTexture(descriptor: desc, iosurface: ioSurface, plane: 0) {
                 return (tex, nil)
             }

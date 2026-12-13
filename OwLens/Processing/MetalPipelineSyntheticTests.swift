@@ -883,6 +883,64 @@ extension MetalPipeline {
             } else { _ = pipe.updateGainMap(nil) }
             return true
         }
+        // Run separately so a backend-specific fusion failure cannot mask crop errors.
+        for curve in [LogCurveType.sLog3Cine, .appleLog2] {
+            guard let full = input(4032, 3024) else { return false }
+            let w = 2016, h = 1512
+            benchmarkEnableFusedLogPacking = false
+            // Exercise every CFA with both gain-map and defect correction states.
+            // Return to the timing fixture before collecting interleaved samples.
+            for pattern: Int32 in 0...3 {
+                for gain in [false, true] {
+                    for strength: Float in [0, 1] {
+                        for pipe in [reference, self] {
+                            guard configure(pipe, curve: curve, pattern: pattern, zoom: 1,
+                                            denoise: strength, gain: gain, is422: false) else { return false }
+                        }
+                        benchmarkEnableAlignedCrop = true
+                        let flip = pattern % 2 != 0
+                        guard let expected = snapshot(reference, full, w, h, binned: false, flip: flip,
+                                                      clipping: true, readback: true, expectFusion: false)?.1,
+                              let actual = snapshot(self, full, w, h, binned: false, flip: flip,
+                                                    clipping: true, readback: true, expectFusion: false)?.1,
+                              benchmarkUsedAlignedCrop,
+                              compare(expected, actual, label: "aligned \(curve) CFA=\(pattern) gain=\(gain) DN=\(strength)",
+                                      w: w, h: h, curve: curve, is422: false) else { return false }
+                    }
+                }
+            }
+            for pipe in [reference, self] {
+                guard configure(pipe, curve: curve, pattern: 0, zoom: 1,
+                                denoise: 1, gain: true, is422: false) else { return false }
+            }
+            var alignedExact = true
+            for flip in [false,true] { for clipping in [false,true] {
+                benchmarkEnableAlignedCrop = false
+                guard let expected = snapshot(reference,full,w,h,binned:false,flip:flip,clipping:clipping,readback:true,expectFusion:false)?.1 else { return false }
+                benchmarkEnableAlignedCrop = true
+                guard let actual = snapshot(self,full,w,h,binned:false,flip:flip,clipping:clipping,readback:true,expectFusion:false)?.1 else { return false }
+                if !benchmarkUsedAlignedCrop || expected != actual {
+                    alignedExact = false
+                    print("[AlignedCrop] REJECT curve=\(curve) flip=\(flip) clipping=\(clipping) used=\(benchmarkUsedAlignedCrop)")
+                }
+            } }
+            guard alignedExact else { return false }
+            do {
+                var alignedTimings = [[Double](),[Double]()]
+                for round in 0..<10 { for offset in 0..<2 {
+                    let i = (round+offset)%2
+                    benchmarkEnableAlignedCrop = i == 1
+                    guard let ms = snapshot(self,full,w,h,binned:false,flip:true,clipping:true,readback:false,expectFusion:false)?.0,
+                          benchmarkUsedAlignedCrop == (i == 1) else { return false }
+                    alignedTimings[i].append(ms)
+                } }
+                let med = alignedTimings.map { let a = $0.sorted(); return (a[4]+a[5])/2 }
+                print("[AlignedCrop] curve=\(curve) baseline_ms=\(med[0]) candidate_ms=\(med[1]) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) pixels=exact (20 cases)")
+            }
+            benchmarkEnableAlignedCrop = false
+            trimMemory()
+            reference.trimMemory()
+        }
         guard let small = input(512, 384) else { return false }
         var comparisons = 0
         var fallbackComparisons = 0
@@ -1023,29 +1081,6 @@ extension MetalPipeline {
                 }
                 benchmarkThreadgroup = nil; benchmarkFusedThreadgroup = nil
                 benchmarkEnableFusedLogPacking = false
-                var alignedExact = true
-                for flip in [false,true] { for clipping in [false,true] {
-                    benchmarkEnableAlignedCrop = false
-                    guard let expected = snapshot(reference,full,w,h,binned:false,flip:flip,clipping:clipping,readback:true,expectFusion:false)?.1 else { return false }
-                    benchmarkEnableAlignedCrop = true
-                    guard let actual = snapshot(self,full,w,h,binned:false,flip:flip,clipping:clipping,readback:true,expectFusion:false)?.1 else { return false }
-                    if !benchmarkUsedAlignedCrop || expected != actual {
-                        alignedExact = false
-                        print("[AlignedCrop] REJECT curve=\(curve) flip=\(flip) clipping=\(clipping) used=\(benchmarkUsedAlignedCrop)")
-                    }
-                } }
-                if alignedExact {
-                    var alignedTimings = [[Double](),[Double]()]
-                    for round in 0..<10 { for offset in 0..<2 {
-                        let i = (round+offset)%2
-                        benchmarkEnableAlignedCrop = i == 1
-                        guard let ms = snapshot(self,full,w,h,binned:false,flip:true,clipping:true,readback:false,expectFusion:false)?.0,
-                              benchmarkUsedAlignedCrop == (i == 1) else { return false }
-                        alignedTimings[i].append(ms)
-                    } }
-                    let med = alignedTimings.map { let a = $0.sorted(); return (a[4]+a[5])/2 }
-                    print("[AlignedCrop] curve=\(curve) baseline_ms=\(med[0]) candidate_ms=\(med[1]) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) pixels=exact (4 cases)")
-                }
                 benchmarkEnableAlignedCrop = false
             }
             trimMemory()

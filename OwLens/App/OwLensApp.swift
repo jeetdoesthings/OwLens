@@ -268,8 +268,11 @@ struct RootView: View {
         guard viewModel.isCameraReady, !viewModel.isRecording, !viewModel.isSaving, !Task.isCancelled else {
             print("[LiveCopyTest] ABORT camera not ready"); return
         }
-        let requestedLens: AVCaptureDevice.DeviceType? = args.contains("-OwLensTestUltrawide") ? .builtInUltraWideCamera : (args.contains("-OwLensTestTelephoto") ? .builtInTelephotoCamera : nil)
-        if let requestedLens {
+        let requestedLens: AVCaptureDevice.DeviceType = args.contains("-OwLensTestUltrawide") ? .builtInUltraWideCamera : (args.contains("-OwLensTestTelephoto") ? .builtInTelephotoCamera : .builtInWideAngleCamera)
+        guard !viewModel.isSwitchingLens, !viewModel.isSwitchingMic else {
+            print("[LiveCopyTest] ABORT camera graph still changing"); return
+        }
+        if viewModel.selectedLens?.deviceType != requestedLens {
             guard !viewModel.controlsLocked, let lens = viewModel.availableLenses.first(where: { $0.deviceType == requestedLens }) else {
                 print("[LiveCopyTest] ABORT test lens unavailable or locked"); return
             }
@@ -283,17 +286,27 @@ struct RootView: View {
                 print("[LiveCopyTest] ABORT test lens switch failed"); return
             }
         }
+        viewModel.configureRecordingBenchmark(args)
         try? await Task.sleep(for: .seconds(3))
         guard !Task.isCancelled, !viewModel.isRecording, UIApplication.shared.applicationState == .active else { return }
         let sustained = args.contains("-OwLensSustainedTest")
+        guard viewModel.captureController.activeDevice?.deviceType == requestedLens,
+              !viewModel.isSwitchingLens, !viewModel.isSwitchingMic else {
+            print("[LiveCopyTest] ABORT wrong lens or unsettled graph"); return
+        }
         let guarded = sustained || args.contains("-OwLensGuardedTest")
+        let seconds = sustained ? 60 : (guarded ? 20 : 10)
+        viewModel.updateStorageEstimate()
+        guard viewModel.remainingRecordSeconds >= seconds + 2 else {
+            print("[LiveCopyTest] ABORT insufficient space for full test"); return
+        }
         if guarded && ProcessInfo.processInfo.thermalState.rawValue > ProcessInfo.ThermalState.fair.rawValue {
             print("[LiveCopyTest] ABORT thermal=\(ProcessInfo.processInfo.thermalState.rawValue)"); return
         }
         viewModel.startRecording()
         guard viewModel.isRecording else { print("[LiveCopyTest] ABORT start failed"); return }
         print("[LiveCopyTest] RECORDING method=\(method)")
-        for _ in 0..<(sustained ? 60 : (guarded ? 20 : 10)) {
+        for _ in 0..<seconds {
             try? await Task.sleep(for: .seconds(1))
             if Task.isCancelled || !viewModel.isRecording { break }
             if guarded && ProcessInfo.processInfo.thermalState.rawValue > ProcessInfo.ThermalState.fair.rawValue {

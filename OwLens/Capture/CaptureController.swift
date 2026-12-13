@@ -135,6 +135,9 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private var recordingCaptureErrorCodes: [String: Int] = [:]
     private var recordingFailedSubmissionReadiness: [Int: Int] = [:]
     private var recordingSensorReleaseCount = 0
+    #if DEBUG
+    private var timings = StageTimings()
+    #endif
     private var recordingSensorReleaseMs = 0.0
     private var recordingSensorReleaseMaxMs = 0.0
     private var recordingFinishErrors = 0
@@ -1875,6 +1878,9 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 recordingCaptureErrorCodes.removeAll(keepingCapacity: true)
                 recordingFailedSubmissionReadiness.removeAll(keepingCapacity: true)
                 recordingSensorReleaseCount = 0
+                #if DEBUG
+                timings = StageTimings()
+                #endif
                 recordingSensorReleaseMs = 0
                 recordingSensorReleaseMaxMs = 0
                 recordingFinishErrors = 0
@@ -1930,7 +1936,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             let requestDuration = (lastRequestHostTime ?? 0) - (firstRequestHostTime ?? 0)
             let requestFPS = requestDuration > 0
                 ? Double(max(0, recordingCaptureRequests - 1)) / requestDuration : 0
-            return [
+            let report = [
                 "lens": recordingLensName,
                 "rawWidth": String(recordingRawWidth), "rawHeight": String(recordingRawHeight),
                 "requested": String(recordingCaptureRequests), "requestFPS": String(requestFPS),
@@ -1962,6 +1968,11 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 "activeVideoMinFrameDuration": String(recordingVideoMinDuration),
                 "activeVideoMaxFrameDuration": String(recordingVideoMaxDuration)
             ]
+            #if DEBUG
+            return report.merging(timings.report) { old, _ in old }
+            #else
+            return report
+            #endif
         }
     }
 
@@ -2200,6 +2211,9 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             if captureSessionIDs[uniqueID] == recordingSessionCounter,
                let shot = shotStates[uniqueID] {
                 let milliseconds = (now - shot.submittedHostTime) * 1000
+                #if DEBUG
+                timings.add("sensorSlot", milliseconds)
+                #endif
                 recordingSensorReleaseCount += 1
                 recordingSensorReleaseMs += milliseconds
                 recordingSensorReleaseMaxMs = max(recordingSensorReleaseMaxMs, milliseconds)
@@ -2437,6 +2451,11 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         state.gains = state.camera.deviceWhiteBalanceGains
         let snapshot = state
         captureLock.withLock {
+            #if DEBUG
+            if captureSessionIDs[id] == recordingSessionCounter {
+                timings.add("submitToWillCapture", (CACurrentMediaTime() - snapshot.submittedHostTime) * 1000)
+            }
+            #endif
             if shotStates[id] != nil { shotStates[id] = snapshot }
         }
     }
@@ -2464,13 +2483,25 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         releaseSensorSlot(for: resolvedSettings.uniqueID)
         releaseISPSlot(for: resolvedSettings.uniqueID)
         captureLock.withLock {
+            #if DEBUG
+            if captureSessionIDs[resolvedSettings.uniqueID] == recordingSessionCounter,
+               let shot = shotStates[resolvedSettings.uniqueID] {
+                timings.add("submitToFinish", (CACurrentMediaTime() - shot.submittedHostTime) * 1000)
+            }
+            #endif
             _ = captureSessionIDs.removeValue(forKey: resolvedSettings.uniqueID)
             _ = shotStates.removeValue(forKey: resolvedSettings.uniqueID)
         }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        #if DEBUG
+        let arrived = CACurrentMediaTime()
+        #endif
         photoProcessingLock.lock()
+        #if DEBUG
+        let acquired = CACurrentMediaTime()
+        #endif
         defer { photoProcessingLock.unlock() }
         let requestID = photo.resolvedSettings.uniqueID
         guard let shot = captureLock.withLock({
@@ -2534,6 +2565,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
             return
         }
 
+        let completedCopyMethod = copyMethod
         let copyMilliseconds = (CACurrentMediaTime() - copyStart) * 1000
         let metadataStart = CACurrentMediaTime()
         // Bridge the AVFoundation metadata dictionary once per frame, then
@@ -2626,7 +2658,13 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
             if id > 0 && id == recordingSessionCounter {
                 recordingRawFrames += 1
                 recordingLastExposureSeconds = exposureDuration
-                recordingCopyMethods[copyMethod, default: 0] += 1
+                recordingCopyMethods[completedCopyMethod, default: 0] += 1
+                #if DEBUG
+                timings.add("submitToRAW", (arrived - shot.submittedHostTime) * 1000)
+                timings.add("callbackLock", (acquired - arrived) * 1000)
+                timings.add("copy", copyMilliseconds)
+                timings.add("metadata", metadataMilliseconds)
+                #endif
                 recordingCopyMilliseconds += copyMilliseconds
                 recordingMaxCopyMilliseconds = max(recordingMaxCopyMilliseconds, copyMilliseconds)
                 recordingMetadataMilliseconds += metadataMilliseconds
