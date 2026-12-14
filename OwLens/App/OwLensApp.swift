@@ -258,7 +258,12 @@ struct RootView: View {
     @MainActor
     private func runLiveCopyTest() async {
         let args = ProcessInfo.processInfo.arguments
-        let method = args.contains("-OwLensCombinedExperiment") ? "combined" : (args.contains("-OwLensCPUCopy") ? "cpu" : "gpu")
+        let method: String
+        if args.contains("-OwLensInterleave") { method = "interleaved" }
+        else if args.contains("-OwLensCombinedExperiment") { method = "combined" }
+        else if args.contains("-OwLensCPUCopy") { method = "cpu" }
+        else if args.contains("-OwLensTestDefaults") { method = "defaults" }
+        else { method = "gpu" }
         print("[LiveCopyTest] BEGIN method=\(method)")
         for _ in 0..<120 {
             guard !Task.isCancelled else { return }
@@ -287,8 +292,24 @@ struct RootView: View {
             }
         }
         viewModel.configureRecordingBenchmark(args)
-        try? await Task.sleep(for: .seconds(3))
-        guard !Task.isCancelled, !viewModel.isRecording, UIApplication.shared.applicationState == .active else { return }
+        // Allow the asynchronous preset, frame duration and exposure changes to settle.
+        let target = CMTime(value: 1, timescale: 24)
+        var consecutiveLocks = 0
+        for _ in 0..<30 {
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled else { return }
+            if let camera = viewModel.captureController.activeDevice, camera.deviceType == requestedLens,
+               camera.activeVideoMinFrameDuration == target, camera.activeVideoMaxFrameDuration == target {
+                consecutiveLocks += 1
+            } else {
+                consecutiveLocks = 0
+            }
+        }
+        guard consecutiveLocks >= 10, !viewModel.isRecording, UIApplication.shared.applicationState == .active else {
+            print("[LiveCopyTest] ABORT inactive or unstable 24 fps lock")
+            return
+        }
+        print("[LiveCopyTest] confirmed 24 fps lock")
         let sustained = args.contains("-OwLensSustainedTest")
         guard viewModel.captureController.activeDevice?.deviceType == requestedLens,
               !viewModel.isSwitchingLens, !viewModel.isSwitchingMic else {

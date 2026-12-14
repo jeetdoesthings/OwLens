@@ -163,6 +163,11 @@ final class MetalPipeline: @unchecked Sendable {
     // Production capture always uses the verified two-pass path.
     private let fusedLogPackingPipeline: MTLComputePipelineState?
     var benchmarkEnableFusedLogPacking = ProcessInfo.processInfo.arguments.contains("-OwLensFusedLogPacking")
+    // Two six-frame copy blocks per shader variant on the serial submission queue.
+    private let interleave = ProcessInfo.processInfo.arguments.contains("-OwLensInterleave")
+        && DeviceCapabilities.hardwareMachineIdentifier() == "iPhone13,3"
+    private var benchmarkFrame = 0
+    private var interleaveCandidate = false
     private let combinedExperiment = ProcessInfo.processInfo.arguments.contains("-OwLensCombinedExperiment")
     private let livePackingCounts = OSAllocatedUnfairLock(initialState: [String: Int]())
     private let liveTiming = OSAllocatedUnfairLock(initialState: StageTimings())
@@ -814,7 +819,7 @@ final class MetalPipeline: @unchecked Sendable {
         crop: CropParams, curve: LogCurveType, cb: MTLCommandBuffer
     ) -> (CVPixelBuffer, [Any])? {
         let width = log.width, height = log.height
-        guard benchmarkEnableFusedLogPacking || (combinedExperiment && Self.selectiveFusionEligible(machine: DeviceCapabilities.hardwareMachineIdentifier(), sceneWidth: scene.width, sceneHeight: scene.height, width: width, height: height, crop: crop, curve: curve, is422: use422Encoding)),
+        guard benchmarkEnableFusedLogPacking || ((combinedExperiment || interleaveCandidate) && Self.selectiveFusionEligible(machine: DeviceCapabilities.hardwareMachineIdentifier(), sceneWidth: scene.width, sceneHeight: scene.height, width: width, height: height, crop: crop, curve: curve, is422: use422Encoding)),
               !fusedPackingDisabledAfterError.withLock({ $0 }),
               !use422Encoding, curve != .linear,
               width > 0, height > 0, width % 2 == 0, height % 2 == 0,
@@ -899,6 +904,8 @@ final class MetalPipeline: @unchecked Sendable {
         benchmarkUsedDefectRegion = false
         benchmarkUsedFusedLogPacking = false
         benchmarkUsedAlignedCrop = false
+        interleaveCandidate = interleave && encodeAsBGRA && (benchmarkFrame / 12) % 2 == 1
+        if interleave && encodeAsBGRA { benchmarkFrame &+= 1 }
         #endif
         let fullW = CVPixelBufferGetWidth(pixelBuffer)
         let fullH = CVPixelBufferGetHeight(pixelBuffer)
@@ -1069,7 +1076,7 @@ final class MetalPipeline: @unchecked Sendable {
             var selectedLogPipeline = logEncodePipeline
             var selectedLogThreads = logEncodeThreads
             #if DEBUG
-            if benchmarkEnableAlignedCrop, encodeAsBGRA, !use422Encoding,
+            if benchmarkEnableAlignedCrop || interleaveCandidate, encodeAsBGRA, !use422Encoding,
                frameCurve == .appleLog2 || frameCurve == .sLog3Cine,
                encodeWidth == 2016, encodeHeight == 1512,
                !alignedDisabled.withLock({ $0 }), let aligned = alignedCropPipeline,
@@ -1110,6 +1117,7 @@ final class MetalPipeline: @unchecked Sendable {
         let rawLifetime = SendableBox(value: (pixelBuffer, raw.wrapper))
         let completionBox = SendableBox(value: completion)
         #if DEBUG
+        let compareStages = interleave
         let usedAligned = benchmarkUsedAlignedCrop
         let usedFusedPackingInFrame = benchmarkUsedFusedLogPacking
         #endif
@@ -1126,9 +1134,15 @@ final class MetalPipeline: @unchecked Sendable {
                 let method = usedFusedPackingInFrame ? "fused" : (usedAligned ? "aligned" : "baseline")
                 let key = cb.status == .completed ? method : method + "Failed"
                 if usedAligned && cb.status != .completed { self?.alignedDisabled.withLock { $0 = true } }
+                let paired = compareStages && cb.status == .completed
+                let validGPUTime = cb.gpuStartTime > 0 && gpuMs > 0
                 self?.liveTiming.withLock {
                     $0.add("processingWall", dtMs)
-                    if cb.gpuStartTime > 0 && gpuMs > 0 { $0.add("gpuExecution", gpuMs) }
+                    if paired {
+                        $0.add(method + "Wall", dtMs)
+                        if validGPUTime { $0.add(method + "GPU", gpuMs) }
+                    }
+                    if validGPUTime { $0.add("gpuExecution", gpuMs) }
                 }
                 self?.livePackingCounts.withLock { $0[key, default: 0] += 1 }
             }

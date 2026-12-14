@@ -450,7 +450,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         }
     }
     @Published var droppedFrames: Int = 0
-    @Published private(set) var recordingFPSLabel: String?
 
     /// Runtime device probe (set once at setup).
     @Published private(set) var capabilities: DeviceCapabilities?
@@ -2634,7 +2633,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             recordingStartTime = recordingDate
             lastRecordingProgressTime = CACurrentMediaTime()
             lastRecordedDuration = 0
-            recordingFPSLabel = nil
             recordingDuration = "00:00"
             activePanel = nil
 
@@ -3282,8 +3280,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         let durationText = String(format: "%02d:%02d", minutes, seconds)
         if recordingDuration != durationText {
             recordingDuration = durationText
-            let label = progress.uniqueFPS.map { String(format: "%.1f FPS", $0) }
-            if recordingFPSLabel != label { recordingFPSLabel = label }
         }
 
         // Storage countdown & auto-stop check

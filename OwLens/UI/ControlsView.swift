@@ -212,11 +212,11 @@ struct ControlsView: View {
                             Text(viewModel.recordingDuration)
                                 .font(.appMono(.bold, size: 12))
                                 .foregroundColor(.white)
-                            Text(viewModel.recordingFPSLabel ?? "––.– FPS")
+                            Text("\(viewModel.selectedFPS.label) FPS")
                                 .font(.appMono(.semiBold, size: 8))
                                 .foregroundColor(OwLensTheme.textSecondary)
-                                .accessibilityLabel("Average unique frames per second")
-                                .accessibilityValue(viewModel.recordingFPSLabel ?? "Measuring")
+                                .accessibilityLabel("Selected frame rate")
+                                .accessibilityValue("\(viewModel.selectedFPS.label) frames per second")
                         }
                     }
 

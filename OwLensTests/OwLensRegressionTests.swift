@@ -11,7 +11,7 @@ final class OwLensRegressionTests: XCTestCase {
     func testRecordingProgressExcludesHolds() {
         typealias Progress = VideoWriter.RecordingProgress
         XCTAssertNil(Progress(duration: 0, uniqueFrames: 0).uniqueFPS)
-        XCTAssertNil(Progress(duration: 0.5, uniqueFrames: 9).uniqueFPS)
+        XCTAssertEqual(Progress(duration: 0.5, uniqueFrames: 9).uniqueFPS, 18)
         XCTAssertEqual(Progress(duration: 1, uniqueFrames: 7).uniqueFPS, 7)
         XCTAssertEqual(Progress(duration: 20.375, uniqueFrames: 367).uniqueFPS ?? 0, 18.01227, accuracy: 0.00001)
         XCTAssertEqual(Progress(duration: 10, uniqueFrames: 240).uniqueFPS, 24)
@@ -706,6 +706,18 @@ final class OwLensRegressionTests: XCTestCase {
         var offset = ultra; offset.startX = 47.5; XCTAssertFalse(eligible(offset))
     }
 
+    func testRecordingCopyPolicy() {
+        func selected(_ w: Int, _ h: Int, _ model: String = "iPhone13,3", recording: Bool = true) -> Bool {
+            CaptureController.prefersCPUCopy(hardware: model, width: w, height: h, recording: recording)
+        }
+        XCTAssertTrue(selected(4032, 3024))
+        XCTAssertTrue(selected(4224, 3024))
+        XCTAssertFalse(selected(4032, 3024, recording: false))
+        XCTAssertFalse(selected(4032, 3024, "iPhone13,2"))
+        XCTAssertFalse(selected(4032, 2268))
+        XCTAssertFalse(selected(4000, 3024))
+    }
+
     func testCPUCopyCandidateRejectsIncompatibleBuffersAndPreservesPadding() throws {
         let width = 48, height = 12
         func buffer(_ w: Int, _ h: Int, _ format: OSType, _ alignment: Int) throws -> CVPixelBuffer {
@@ -731,7 +743,7 @@ final class OwLensRegressionTests: XCTestCase {
                 }
             }
             try access(dst) { base, stride in memset(base, 0xFF, stride * height) }
-            XCTAssertTrue(CaptureController.copyBayerCPUExperiment(src, to: dst))
+            XCTAssertTrue(CaptureController.copyBayerCPU(src, to: dst))
             try access(src, .readOnly) { a, aStride in
                 try access(dst, .readOnly) { b, bStride in
                     for y in 0..<height {
@@ -743,9 +755,9 @@ final class OwLensRegressionTests: XCTestCase {
             }
             let wrongSize = try buffer(width + 2, height, format, 64)
             let wrongFormat = try buffer(width, height, kCVPixelFormatType_32BGRA, 64)
-            XCTAssertFalse(CaptureController.copyBayerCPUExperiment(src, to: wrongSize))
-            XCTAssertFalse(CaptureController.copyBayerCPUExperiment(src, to: wrongFormat))
-            XCTAssertFalse(CaptureController.copyBayerCPUExperiment(wrongFormat, to: wrongFormat))
+            XCTAssertFalse(CaptureController.copyBayerCPU(src, to: wrongSize))
+            XCTAssertFalse(CaptureController.copyBayerCPU(src, to: wrongFormat))
+            XCTAssertFalse(CaptureController.copyBayerCPU(wrongFormat, to: wrongFormat))
         }
     }
     #endif
@@ -878,7 +890,7 @@ final class OwLensRegressionTests: XCTestCase {
         #if DEBUG
         // Verify the actual candidate helper against the same poisoned full-size Bayer buffer.
         try poisonDestination()
-        XCTAssertTrue(CaptureController.copyBayerCPUExperiment(source, to: destination))
+        XCTAssertTrue(CaptureController.copyBayerCPU(source, to: destination))
         try verifyVisibleBytes()
         print("[RAWCopy] CPU candidate helper exact visible-byte check passed")
         #endif

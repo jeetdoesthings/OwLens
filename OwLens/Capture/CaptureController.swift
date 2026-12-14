@@ -137,6 +137,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private var recordingSensorReleaseCount = 0
     #if DEBUG
     private var timings = StageTimings()
+    private var unlockedRequests = 0
     #endif
     private var recordingSensorReleaseMs = 0.0
     private var recordingSensorReleaseMaxMs = 0.0
@@ -1880,6 +1881,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 recordingSensorReleaseCount = 0
                 #if DEBUG
                 timings = StageTimings()
+                unlockedRequests = 0
                 #endif
                 recordingSensorReleaseMs = 0
                 recordingSensorReleaseMaxMs = 0
@@ -1969,7 +1971,9 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 "activeVideoMaxFrameDuration": String(recordingVideoMaxDuration)
             ]
             #if DEBUG
-            return report.merging(timings.report) { old, _ in old }
+            var measured = report.merging(timings.report) { old, _ in old }
+            measured["unlockedRequests"] = String(unlockedRequests)
+            return measured
             #else
             return report
             #endif
@@ -2184,6 +2188,12 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 if firstRequestHostTime == nil { firstRequestHostTime = submittedHostTime }
                 lastRequestHostTime = submittedHostTime
                 recordingLensName = camera.deviceType.rawValue
+                #if DEBUG
+                let target = 1.0 / 24.0
+                if !(abs(minDuration - target) < 1e-6 && abs(maxDuration - target) < 1e-6) {
+                    unlockedRequests += 1
+                }
+                #endif
                 recordingVideoMinDuration = minDuration
                 recordingVideoMaxDuration = maxDuration
                 if recoveringSlot { recordingRecoveredTicks += 1 }
@@ -2280,12 +2290,22 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// Deep-copy Bayer plane into a pooled buffer so AVCapture can recycle its internal buffer and start the next RAW.
-    /// Reuses pooled IOSurfaces; neither path publishes the destination until the copy completes.
+    static func prefersCPUCopy(hardware: String, width: Int, height: Int, recording: Bool) -> Bool {
+        recording && hardware == "iPhone13,3" && height == 3024 && (width == 4032 || width == 4224)
+    }
+
     #if DEBUG
-    private static let benchmarkCPUCopy = ProcessInfo.processInfo.arguments.contains("-OwLensCPUCopy") || ProcessInfo.processInfo.arguments.contains("-OwLensCombinedExperiment")
+    // Explicit benchmarks retain a GPU control even on devices using CPU copies by default.
+    private static let interleave = ProcessInfo.processInfo.arguments.contains("-OwLensInterleave")
+    private static let copyOverride: Bool? = {
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("-OwLensCPUCopy") || args.contains("-OwLensCombinedExperiment") { return true }
+        return args.contains("-OwLensLiveCopyTest") && !args.contains("-OwLensTestDefaults") ? false : nil
+    }()
     #endif
-    private func copyBayerPixelBuffer(_ src: CVPixelBuffer, method: inout String) -> CVPixelBuffer? {
+
+    /// Release AVCapture's surface promptly. Both paths finish copying before publishing the buffer.
+    private func copyBayerPixelBuffer(_ src: CVPixelBuffer, recording: Bool, method: inout String) -> CVPixelBuffer? {
         let width = CVPixelBufferGetWidth(src)
         let height = CVPixelBufferGetHeight(src)
         let format = CVPixelBufferGetPixelFormatType(src)
@@ -2314,12 +2334,17 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 
         guard let dst else { return nil }
 
+        var preferCPU = Self.prefersCPUCopy(hardware: hardwareModel, width: width, height: height, recording: recording)
         #if DEBUG
-        if Self.benchmarkCPUCopy, Self.copyBayerCPUExperiment(src, to: dst) {
-            method = "cpuExperiment"
-            return dst
+        if let override = Self.copyOverride { preferCPU = override }
+        if Self.interleave && recording {
+            preferCPU = captureLock.withLock { ((recordingPhotoCallbacks - 1) / 6) % 2 == 1 }
         }
         #endif
+        if preferCPU, Self.copyBayerCPU(src, to: dst) {
+            method = "cpu"
+            return dst
+        }
 
         // Baseline GPU blit via Metal IOSurface binding.
         // Use dedicated blit queue so DMA copy never waits behind heavy Metal compute kernels
@@ -2400,8 +2425,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         return dst
     }
 
-    #if DEBUG
-    static func copyBayerCPUExperiment(_ src: CVPixelBuffer, to dst: CVPixelBuffer) -> Bool {
+    static func copyBayerCPU(_ src: CVPixelBuffer, to dst: CVPixelBuffer) -> Bool {
         let width = CVPixelBufferGetWidth(src)
         let height = CVPixelBufferGetHeight(src)
         guard width > 0, height > 0, width <= Int.max / 2,
@@ -2434,7 +2458,6 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         }
         return true
     }
-    #endif
 }
 
 // MARK: - Photo delegate
@@ -2543,7 +2566,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         let photoTime = photo.timestamp
         let photoWidth = CVPixelBufferGetWidth(systemBuffer)
         let photoHeight = CVPixelBufferGetHeight(systemBuffer)
-        captureLock.withLock {
+        let recordingFrame = captureLock.withLock {
             if captureSessionIDs[requestID] == recordingSessionCounter {
                 recordingPhotoCallbacks += 1
                 recordingRawWidth = photoWidth
@@ -2552,12 +2575,14 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
                     if !firstPhotoTimestamp.isNumeric || photoTime < firstPhotoTimestamp { firstPhotoTimestamp = photoTime }
                     if !lastPhotoTimestamp.isNumeric || photoTime > lastPhotoTimestamp { lastPhotoTimestamp = photoTime }
                 }
+                return true
             }
+            return false
         }
         // CRITICAL: copy into our pooled buffer so system can recycle systemBuffer.
         let copyStart = CACurrentMediaTime()
         var copyMethod = "unknown"
-        guard let owned = copyBayerPixelBuffer(systemBuffer, method: &copyMethod) else {
+        guard let owned = copyBayerPixelBuffer(systemBuffer, recording: recordingFrame, method: &copyMethod) else {
             captureLock.withLock {
                 if captureSessionIDs[requestID] == recordingSessionCounter { recordingCopyFailures += 1 }
             }
@@ -2663,6 +2688,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
                 timings.add("submitToRAW", (arrived - shot.submittedHostTime) * 1000)
                 timings.add("callbackLock", (acquired - arrived) * 1000)
                 timings.add("copy", copyMilliseconds)
+                if Self.interleave { timings.add(completedCopyMethod + "Copy", copyMilliseconds) }
                 timings.add("metadata", metadataMilliseconds)
                 #endif
                 recordingCopyMilliseconds += copyMilliseconds

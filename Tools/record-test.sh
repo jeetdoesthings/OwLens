@@ -29,13 +29,20 @@ import json,sys,pathlib
 r=json.load(open(sys.argv[1]))
 if pathlib.Path(sys.argv[2]).exists() and json.load(open(sys.argv[2]))['file']==r['file']:
     sys.exit("Stale performance report")
-for group,keys in [('capture','lens sensorSlotP95Ms copyP50Ms photoErrors finishErrors peakSensorRequests'),('processing','packingMethods gpuExecutionP50Ms processingWallP95Ms'),('writer','uniqueFPS heldFrames audioDrops writerDrops'),('media','audioEndMinusVideoMs videoBitDepth'),('energy','startThermalState endThermalState')]:
+if r.get("error") or not r.get("media"):
+    sys.exit("Recording failed: " + (r.get("error") or "missing media report"))
+for group,keys in [('capture','lens copyMethods unlockedRequests sensorSlotP95Ms copyP50Ms photoErrors finishErrors peakSensorRequests'),('processing','packingMethods gpuExecutionP50Ms processingWallP95Ms'),('writer','uniqueFPS heldFrames audioDrops writerDrops'),('media','audioEndMinusVideoMs videoBitDepth'),('energy','startThermalState endThermalState')]:
     print(group,*(k+'='+str(r[group].get(k)) for k in keys.split()))
 args = set(sys.argv[3:])
 expected_lens = ('UltraWide' if '-OwLensTestUltrawide' in args else
                  'Telephoto' if '-OwLensTestTelephoto' in args else 'WideAngle')
 if r['capture']['lens'] != 'AVCaptureDeviceTypeBuiltIn' + expected_lens + 'Camera':
     sys.exit("Wrong lens")
+if int(r['capture']['unlockedRequests']):
+    sys.exit("Unstable 24 fps lock during capture")
+for key in ('activeVideoMinFrameDuration', 'activeVideoMaxFrameDuration'):
+    if not abs(float(r['capture'][key]) - 1/24) < 1e-6:
+        sys.exit("Sensor did not hold the 24 fps setting")
 media = r['media']
 expected_size = (1920, 1080) if '-OwLensTestHD' in args else (2016, 1512)
 curve = 'AppleLog2' if '-OwLensTestAppleLog' in args else 'SLog3'

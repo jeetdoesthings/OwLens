@@ -104,3 +104,34 @@ The final source caches four IOSurface descriptors on the serial queue, removes 
 Reproduced Apple Log 2 CFA 0 variant 0 against Build 67 source compiled for macOS. The first fixture had 17 differing scene half words (4 R, 6 G, 7 B), one LOG G word and one Y code. The stable demosaic helper is shared across two entry points and emitted as an out-of-line function in the Metal compiler IR. The compact helper was inlined. Making the compact helper noinline restored exact comparisons twice on this Mac. The first arithmetic operation to diverge has not been isolated.
 
 Run Tools/offline-metal.sh compact from the sibling OwLens-build69 checkout. All 75 comparisons passed with 51 compact dispatches, including separate fallback, recovery and texture-reuse checks. For 1080p unbinned, logical bytes per scene texture declined from 97,542,144 to 73,801,728. At 1.5× Open Gate zoom the compact allocation was 44,216,320 bytes. Binned 1080p was slower on both Mac runs. These counts exclude texture alignment and other GPU allocations. The device test build compiled. Keep compact off pending A14 binary-reference tests and on-device performance measurements.
+
+### 2026-12-14 — iPhone 12 Pro recording comparisons
+
+Device iPhone13,3, A14. Open Gate 2016×1512 HEVC Main10, 100 Mbps target, 24 fps, 180° shutter. Debug camera tests use a 20 second target. The initial lock is requested after choosing the lens via selectedFPS. The harness now requires both sensor frame-duration bounds to equal 1/24 for the final ten samples of the three second settling period. The report counts unlocked RAW requests and the runner fails if that count is nonzero. The static FPS label shows the selected file cadence. Actual fresh frames, holds and drops remain separate in reports.
+
+The pinned Build 67 reference comparisons passed, including 40 aligned cases. The separate compact branch passed pixel comparisons but lost time on all measured A14 geometries. Unbinned HD went from 12.76 to 13.02 ms, binned HD from 10.06 to 10.47 ms and 1.5× Open Gate from 11.69 to 11.93 ms. Leave compact disabled.
+
+S-Log3 initial runs had both duration limits at 1/24 at the last request. Per-request lock counting was added after these runs. Each GPU-copy baseline had one failed photo request. Main baseline ran at nominal pressure, the other five at fair. Each output had verified embedded motion, zero writer and audio drops, and 10-bit HEVC. Local logs and reports under artifacts/dec14 are excluded from Git.
+
+| Run | Copy p50 / p95 ms | GPU p50 ms | Processing p95 ms | Fresh fps | Holds |
+| --- | --- | --- | --- | --- | --- |
+| Main GPU | 5.875 / 10.25 | 23.25 | 36.25 | 23.805 | 4 |
+| Main CPU | 5 / 7 | 25.75 | 39.5 | 24 | 0 |
+| Main CPU aligned | 5 / 6.5 | 25.75 | 35.375 | 23.951 | 1 |
+| Ultra GPU | 7.625 / 11.875 | 16.25 | 25.125 | 17.889 | 124 |
+| Ultra CPU | 5.125 / 6.875 | 16.375 | 23.375 | 18.012 | 122 |
+| Ultra CPU fused | 5.125 / 7 | 16.375 | 24.625 | 17.963 | 123 |
+
+Reproduce with Tools/record-test.sh and a new prefix. Without flags the test uses the original GPU copy. Use -OwLensTestDefaults for release policy or -OwLensInterleave on iPhone13,3 for alternating blocks of six RAW callbacks per copy method and twelve encoded submissions per shader. Inspect the actual dispatch counts. These are stage comparisons and cannot attribute a whole clip's fresh rate to either method. Keep the phone cool and check storage between trials. Interrupted, overheated and incomplete runs are excluded.
+
+The later interleaved runs had zero unlocked requests across 1,345 submissions. The two paths shared the same recording settings. Timing distributions use 0.125 ms bins. p95 is the slow-frame measure for this comparison.
+
+| Lens and curve | GPU → CPU copy p50 ms | GPU → CPU copy p95 ms | Standard → candidate processing p95 ms | Fresh fps | Failed photo requests |
+| --- | --- | --- | --- | --- | --- |
+| 1× Apple Log 2 | 5.125 → 5.5 | 10.875 → 8 | 45.375 → 43.25 aligned | 23.902 | 1 |
+| 2× S-Log3 | 5.75 → 5.25 | 9.5 → 7.75 | 53.875 → 46.5 aligned | 23.804 | 2 |
+| 0.5× Apple Log 2 | 7.25 → 5.25 | 10.75 → 7.125 | 23.875 → 23.5 fused | 17.976 | 0 |
+
+Enable checked CPU copies on iPhone13,3 for tagged recording requests with 4032×3024 or 4224×3024 14-bit Bayer buffers. Fall back to the existing GPU path if the CPU copy is unavailable. Visible bytes matched in both full-size tests. The copy p95 improved by 18–34% on all three lenses. Apple Log 2 main median copy regressed by 0.375 ms, while its p99 fell from 22.375 to 10.25 ms. Favor the tail for the 41.67 ms frame budget. No sustained FPS, battery or thermal benefit established. Leave both shader candidates off given mixed medians and capture failures. No sensor, RAW quality, encoder or audio changes.
+
+The 2× default run had 23.658 fresh fps and three camera errors. Two additional 2× runs stopped early under thermal pressure. One failed with Disk Full. Subsequent testing resumed after space was freed. Repeated thermal cutoffs prevented a complete six-way interleaved lens/curve matrix. Check the AVFoundation failures separately before publishing. All playable tests passed in-app media verification and were removed using temporary test-only cleanup. The failed recording and its motion file were verified by filename and digest before removal. No deletion harness ships.

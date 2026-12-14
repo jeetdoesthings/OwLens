@@ -100,9 +100,9 @@ final class VideoWriter: @unchecked Sendable {
         let duration: Double
         let uniqueFrames: Int64
 
-        // Cumulative fresh frames per timeline second. Suppress startup jitter.
+        // Cumulative fresh frames per timeline second, including sub-second clips.
         var uniqueFPS: Double? {
-            guard duration >= 1, duration.isFinite else { return nil }
+            guard duration > 0, duration.isFinite else { return nil }
             return Double(uniqueFrames) / duration
         }
     }
@@ -122,7 +122,7 @@ final class VideoWriter: @unchecked Sendable {
             "timelineFrames": String(frameCount),
             "uniqueFrames": String(realFrameCount),
             "heldFrames": String(frameCount - realFrameCount),
-            "uniqueFPS": String(duration > 0 ? Double(realFrameCount) / duration : 0),
+            "uniqueFPS": String(RecordingProgress(duration: duration, uniqueFrames: realFrameCount).uniqueFPS ?? 0),
             "durationSeconds": String(duration),
             "writerDrops": String(droppedFrames),
             "slotCollisionDrops": String(slotCollisionDrops),
