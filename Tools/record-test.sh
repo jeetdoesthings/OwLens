@@ -57,6 +57,15 @@ for group, keys in [('capture', 'photoErrors finishErrors copyFailures'),
         sys.exit("Review errors in " + group)
 if r['error'] or not r['embeddedMotionVerified'] or r['rawQueueDrops']:
     sys.exit("Review recording integrity")
+if expected_lens in ('WideAngle', 'Telephoto'):
+    capture, writer = r['capture'], r['writer']
+    frames = int(writer['uniqueFrames'])
+    if (int(capture['exposureGaps']) or int(writer['heldFrames']) or
+            any(int(capture[k]) != frames for k in ('requested', 'photoCallbacks', 'rawDelivered')) or
+            abs(media['videoDurationSeconds'] * 24 - frames) > 0.001):
+        sys.exit("Wide/telephoto capture did not deliver 24 fresh frames per second")
+    if media.get('avBoundaryWarning'):
+        sys.exit("Audio/video boundary mismatch")
 PY
         exit 0
     fi

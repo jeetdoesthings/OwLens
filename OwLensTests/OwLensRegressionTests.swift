@@ -147,11 +147,15 @@ final class OwLensRegressionTests: XCTestCase {
     }
 
     func testWideRecordingRequestOverlapIsBoundedAndDeviceSpecific() {
-        XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInWideAngleCamera, recording: true, baseline: 2), 3)
+        for lens in [AVCaptureDevice.DeviceType.builtInWideAngleCamera, .builtInTelephotoCamera] {
+            XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: lens, recording: true, baseline: 3), 2)
+            XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: lens, recording: false, baseline: 3), 3)
+        }
+        XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInWideAngleCamera, recording: true, baseline: 2), 2)
         XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInWideAngleCamera, recording: false, baseline: 2), 2)
         XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInUltraWideCamera, recording: false, baseline: 2), 3)
         XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInUltraWideCamera, recording: true, baseline: 2), 3)
-        XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInTelephotoCamera, recording: true, baseline: 2), 3)
+        XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInTelephotoCamera, recording: true, baseline: 2), 2)
         XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: .builtInTelephotoCamera, recording: false, baseline: 2), 2)
         XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone15,2", lens: .builtInTelephotoCamera, recording: true, baseline: 2), 2)
         XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone15,2", lens: .builtInWideAngleCamera, recording: true, baseline: 2), 2)
@@ -168,11 +172,11 @@ final class OwLensRegressionTests: XCTestCase {
     func testWideCaptureRetryIsBoundedAndSpaced() {
         let t: UInt64 = 1_000_000_000
         let period: UInt64 = 40_000_000
-        XCTAssertEqual(CaptureController.wideRetryDeadline(tickStart: t, now: t, lastSubmitted: t - period, interval: period), t + 2_000_000)
+        XCTAssertEqual(CaptureController.wideRetryDeadline(tickStart: t, now: t, lastSubmitted: t - period, interval: period), t + 1_000_000)
         XCTAssertEqual(CaptureController.wideRetryDeadline(tickStart: t, now: t + 3_000_000, lastSubmitted: t - 24_000_000, interval: period), t + 6_000_000)
-        XCTAssertEqual(CaptureController.wideRetryDeadline(tickStart: t, now: t + 8_000_000, lastSubmitted: t - period, interval: period), t + 10_000_000)
-        XCTAssertNil(CaptureController.wideRetryDeadline(tickStart: t, now: t + 9_000_000, lastSubmitted: t - period, interval: period))
-        XCTAssertNil(CaptureController.wideRetryDeadline(tickStart: t, now: t, lastSubmitted: t - 10_000_000, interval: period))
+        XCTAssertEqual(CaptureController.wideRetryDeadline(tickStart: t, now: t + 29_000_000, lastSubmitted: t - period, interval: period), t + 30_000_000)
+        XCTAssertNil(CaptureController.wideRetryDeadline(tickStart: t, now: t + 30_000_000, lastSubmitted: t - period, interval: period))
+        XCTAssertNil(CaptureController.wideRetryDeadline(tickStart: t, now: t + 4_000_000, lastSubmitted: t + 2_000_000, interval: period))
         XCTAssertNil(CaptureController.wideRetryDeadline(tickStart: t, now: t - 1, lastSubmitted: 0, interval: period))
         XCTAssertNil(CaptureController.wideRetryDeadline(tickStart: t, now: t, lastSubmitted: 0, interval: 0))
     }

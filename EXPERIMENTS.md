@@ -135,3 +135,16 @@ The later interleaved runs had zero unlocked requests across 1,345 submissions. 
 Enable checked CPU copies on iPhone13,3 for tagged recording requests with 4032×3024 or 4224×3024 14-bit Bayer buffers. Fall back to the existing GPU path if the CPU copy is unavailable. Visible bytes matched in both full-size tests. The copy p95 improved by 18–34% on all three lenses. Apple Log 2 main median copy regressed by 0.375 ms, while its p99 fell from 22.375 to 10.25 ms. Favor the tail for the 41.67 ms frame budget. No sustained FPS, battery or thermal benefit established. Leave both shader candidates off given mixed medians and capture failures. No sensor, RAW quality, encoder or audio changes.
 
 The 2× default run had 23.658 fresh fps and three camera errors. Two additional 2× runs stopped early under thermal pressure. One failed with Disk Full. Subsequent testing resumed after space was freed. Repeated thermal cutoffs prevented a complete six-way interleaved lens/curve matrix. Check the AVFoundation failures separately before publishing. All playable tests passed in-app media verification and were removed using temporary test-only cleanup. The failed recording and its motion file were verified by filename and digest before removal. No deletion harness ships.
+
+### 2026-12-14 — request overlap and fresh frames on iPhone13,3
+
+S-Log3 2016×1512, manual 180°, 24 fps lock checked on every submission, 100 Mbps HEVC Main10. The 1× and 2× baseline errors were AVFoundation -11800 with underlying OSStatus -12686. For gaps with preceding samples in the trace, RAW delivery for the request two positions earlier took 86–97 ms, longer than two frame intervals. The third request failed despite ready status. This correlation motivates capping concurrent sensor requests at two. These are short sequential trials at different thermal states.
+
+| Run | Requests | Photo failures | Fresh frames | Held frames | Fresh fps |
+| --- | --- | --- | --- | --- | --- |
+| 1× baseline | 489 | 1 | 488 | 1 | 23.951 |
+| 2× baseline | 488 | 4 | 484 | 3 | 23.852 |
+| 1× two slots, timer retry | 486 | 0 | 486 | 2 | 23.902 |
+| 2× two slots, timer retry | 486 | 0 | 486 | 2 | 23.902 |
+
+Request limits alone did not satisfy the cadence test. The 2× trial needed 668 retry attempts. The next revision wakes blocked requests from sensor release, bounds retries by tick and session, isolates the recording clock and fetches capacity asynchronously. This revision compiled but remains unverified in live capture after audio activation and app interruptions. All four initial test clips were verified and removed. Tools/record-test.sh now rejects all four reports. Require new clean runs with -OwLensTestDefaults on main and -OwLensTestDefaults -OwLensTestTelephoto on telephoto, then repeat with -OwLensSustainedTest. Keep the 0.5× request policy unchanged.

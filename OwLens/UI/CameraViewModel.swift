@@ -10,6 +10,14 @@ import UniformTypeIdentifiers
 import SwiftUI
 import os
 
+/// Publish the ticking counters only to the small recording status view.
+@MainActor
+final class RecordingClock: ObservableObject {
+    @Published var elapsed = "00:00"
+    @Published var remaining = "—"
+    @Published var secondsLeft = 0
+}
+
 /// Dedicated observable object holding live audio peak levels.
 /// Throttled to ~15 Hz with a deadband filter, isolating VU meter animations
 /// to `MicButton` without invalidating the parent camera HUD.
@@ -432,7 +440,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
 
     /// Frame count for recording telemetry (not published to avoid thrashing SwiftUI on every frame).
     private(set) var frameCount: Int = 0
-    @Published var recordingDuration: String = "00:00"
+    let recordingClock = RecordingClock()
     @Published var statusText: String = "Starting…"
     private var errorDismissWork: DispatchWorkItem?
     @Published var errorMessage: String? {
@@ -489,12 +497,8 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
 
     @Published private(set) var isAutoWhiteBalanceAdjusting: Bool = false
 
-    /// Formatted remaining record time (e.g. "45:12" or "1h 20m").
-    @Published var estimatedRecordTimeText: String = "—"
-    /// Estimated remaining recording time in seconds.
-    @Published var remainingRecordSeconds: Int = 0
-    /// Available storage capacity in bytes.
-    @Published var availableStorageBytes: Int64 = 0
+    var remainingRecordSeconds: Int { recordingClock.secondsLeft }
+    private var recordingCapacityTask: Task<Void, Never>?
 
     private var storageRefreshTimer: Timer?
 
@@ -976,8 +980,12 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
 
         NotificationCenter.default.publisher(for: NSNotification.Name.AVCaptureSessionWasInterrupted, object: captureController.session)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+            .sink { [weak self] notification in
                 guard let self else { return }
+                #if DEBUG
+                let reason = notification.userInfo?[AVCaptureSessionInterruptionReasonKey] as? NSNumber
+                print("[CaptureController] interrupted, reason=\(reason?.intValue ?? -1)")
+                #endif
                 self.isAppActive = false
 
                 self.updateLevelMonitoring()
@@ -2633,7 +2641,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             recordingStartTime = recordingDate
             lastRecordingProgressTime = CACurrentMediaTime()
             lastRecordedDuration = 0
-            recordingDuration = "00:00"
+            recordingClock.elapsed = "00:00"
             activePanel = nil
 
             recordingTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -2699,6 +2707,8 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         zoomMonitor.isZoomFrozen = true
         isRecording = false
         isSaving = true
+        recordingCapacityTask?.cancel()
+        recordingCapacityTask = nil
         recordingTimer?.invalidate()
         recordingTimer = nil
         statusText = "Saving…"
@@ -3278,12 +3288,25 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         let minutes = Int(elapsed) / 60
         let seconds = Int(elapsed) % 60
         let durationText = String(format: "%02d:%02d", minutes, seconds)
-        if recordingDuration != durationText {
-            recordingDuration = durationText
+        if recordingClock.elapsed != durationText {
+            recordingClock.elapsed = durationText
         }
 
         // Storage countdown & auto-stop check
-        updateStorageEstimate()
+        guard recordingCapacityTask == nil else { return }
+        recordingCapacityTask = Task { [weak self] in
+            let available = await Task.detached(priority: .utility) {
+                StorageEstimator.availableDiskSpaceBytes()
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.recordingCapacityTask = nil
+            guard self.isRecording else { return }
+            self.updateStorageEstimate(available: available)
+            self.stopIfOutOfSpace()
+        }
+    }
+
+    private func stopIfOutOfSpace() {
         if remainingRecordSeconds <= 0 && isRecording {
             print("[CameraViewModel] Auto-stopping recording: storage limit reached.")
             stopRecording()
@@ -3315,8 +3338,10 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     }
 
     func updateStorageEstimate() {
-        let available = StorageEstimator.availableDiskSpaceBytes()
-        if availableStorageBytes != available { availableStorageBytes = available }
+        updateStorageEstimate(available: StorageEstimator.availableDiskSpaceBytes())
+    }
+
+    private func updateStorageEstimate(available: Int64) {
         let bytesPerSec = recordingStorageRate ?? StorageEstimator.estimatedBytesPerSecond(
             format: selectedFormat,
             fps: selectedFPS,
@@ -3340,9 +3365,9 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             copiesToChosenFolder: selectedSaveDestination == .files && filesFolderBookmark != nil,
             recordedBytes: recordedBytes
         )
-        if remainingRecordSeconds != remainingSecs { remainingRecordSeconds = remainingSecs }
+        if remainingRecordSeconds != remainingSecs { recordingClock.secondsLeft = remainingSecs }
         let formattedTime = StorageEstimator.formatRemainingTime(seconds: remainingSecs)
-        if estimatedRecordTimeText != formattedTime { estimatedRecordTimeText = formattedTime }
+        if recordingClock.remaining != formattedTime { recordingClock.remaining = formattedTime }
     }
 
     private func startStorageMonitor() {

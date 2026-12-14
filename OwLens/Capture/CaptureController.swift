@@ -84,7 +84,9 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private var nextUltraWideCaptureAt: DispatchTime = .now()
     private var ultraWidePhaseDeadline: DispatchTime = .now()
     private var pendingSlotWakeTick: UInt64?
-    // Wide/telephoto retries are limited to the first quarter of a 24 Hz tick.
+    // Wait for an actual sensor release instead of polling a full queue.
+    private var pendingWideWake: (tick: UInt64, session: UInt64)?
+    // Wide/telephoto retries must finish before the next nominal tick.
     // All deadlines and retry scheduling belong exclusively to captureQueue.
     private var wideTickStartedAt: UInt64 = 0
     private var lastWideSubmissionAt: UInt64 = 0
@@ -226,13 +228,13 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             (lens == .builtInWideAngleCamera || lens == .builtInTelephotoCamera)
     }
 
-    /// Allow one additional outstanding exposure during recording only.
+    /// A third overlapping RAW request can fail while the previous pair is still in flight.
     /// Keep preview, other devices, ISP capacity, and RAW settings unchanged.
     static func sensorRequestLimit(hardware: String, lens: AVCaptureDevice.DeviceType,
                                    recording: Bool, baseline: Int) -> Int {
         guard hardware == "iPhone13,3" else { return baseline }
         if lens == .builtInUltraWideCamera { return 3 }
-        if recording && supportsReadinessPacing(hardware: hardware, lens: lens) { return 3 }
+        if recording && supportsReadinessPacing(hardware: hardware, lens: lens) { return min(2, baseline) }
         return baseline
     }
 
@@ -1843,6 +1845,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             captureSessionIDs.removeAll()
             shotStates.removeAll()
             pendingSlotWakeTick = nil
+            pendingWideWake = nil
         }
     }
 
@@ -1865,6 +1868,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         // Serialize session tagging and ID publication with RAW submissions.
         captureQueue.sync {
         captureLock.withLock {
+            pendingWideWake = nil
             isRecordingMode = recording
             if recording {
                 recordingCaptureRequests = 0
@@ -2005,8 +2009,8 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     static func wideRetryDeadline(tickStart: UInt64, now: UInt64,
                                   lastSubmitted: UInt64, interval: UInt64) -> UInt64? {
         guard interval > 0, now >= tickStart else { return nil }
-        let latest = tickStart + interval / 4
-        let earliest = max(now + 2_000_000, lastSubmitted + interval * 3 / 4)
+        let latest = tickStart + interval * 3 / 4
+        let earliest = max(now + 1_000_000, lastSubmitted + interval * 3 / 4)
         return earliest <= latest ? earliest : nil
     }
 
@@ -2043,7 +2047,10 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         timerGeneration &+= 1
         let generation = timerGeneration
         let slotDriven = usesLowLatencyPath(for: camera)
-        captureLock.withLock { pendingSlotWakeTick = nil }
+        captureLock.withLock {
+            pendingSlotWakeTick = nil
+            pendingWideWake = nil
+        }
         nextUltraWideCaptureAt = .now()
         ultraWidePhaseDeadline = nextUltraWideCaptureAt
         wideTickStartedAt = 0
@@ -2117,7 +2124,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         let period = UInt64(minFrameInterval * 1_000_000_000)
         if let retryID = wideRetrySessionID {
             guard gateWide, retryID == wideRecordingID else { return }
-            let inWindow = now <= wideTickStartedAt + period / 4
+            let inWindow = now <= wideTickStartedAt + period * 3 / 4
             captureLock.withLock {
                 if currentRecordingSessionID == retryID {
                     recordingWideRetryAttempts += 1
@@ -2132,7 +2139,8 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         let ready = readiness == Int(AVCapturePhotoOutput.CaptureReadiness.ready.rawValue)
         let tooSoon = gateWide && lastWideSubmissionAt > 0 &&
             now < lastWideSubmissionAt + period * 3 / 4
-        let (canCapture, sensorLimit) = captureLock.withLock {
+        let (canCapture, sensorLimit, awaitingRelease) = captureLock.withLock {
+            pendingWideWake = nil
             let sensorLimit = Self.sensorRequestLimit(hardware: hardwareModel,
                 lens: lensType, recording: isRecordingMode, baseline: maxSensorInFlight)
             if isRecordingMode, let readiness {
@@ -2148,13 +2156,16 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                     if readinessBlocked { recordingReadinessDeferredTicks += 1 }
                 }
                 if slotDriven { pendingSlotWakeTick = tickID }
-                return (false, sensorLimit)
+                if gateWide && sensorBusy {
+                    pendingWideWake = (tickID, wideRecordingID)
+                }
+                return (false, sensorLimit, gateWide && sensorBusy)
             }
             pendingSlotWakeTick = nil
-            return (true, sensorLimit)
+            return (true, sensorLimit, false)
         }
         guard canCapture else {
-            if gateWide { scheduleWideRetry(tickID: tickID, recordingID: wideRecordingID) }
+            if gateWide && !awaitingRelease { scheduleWideRetry(tickID: tickID, recordingID: wideRecordingID) }
             return
         }
 
@@ -2216,8 +2227,8 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 
     private func releaseSensorSlot(for uniqueID: Int64) {
         let now = CACurrentMediaTime()
-        let wake: UInt64? = captureLock.withLock {
-            guard sensorActiveIDs.remove(uniqueID) != nil else { return nil }
+        let (wake, wideWake): (UInt64?, (tick: UInt64, session: UInt64)?) = captureLock.withLock {
+            guard sensorActiveIDs.remove(uniqueID) != nil else { return (nil, nil) }
             if captureSessionIDs[uniqueID] == recordingSessionCounter,
                let shot = shotStates[uniqueID] {
                 let milliseconds = (now - shot.submittedHostTime) * 1000
@@ -2228,9 +2239,17 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 recordingSensorReleaseMs += milliseconds
                 recordingSensorReleaseMaxMs = max(recordingSensorReleaseMaxMs, milliseconds)
             }
+            let pending = pendingWideWake
+            pendingWideWake = nil
             let tick = pendingSlotWakeTick
             pendingSlotWakeTick = nil
-            return tick
+            return (tick, pending)
+        }
+        if let wideWake {
+            captureQueue.async { [weak self] in
+                self?.captureOneRawFrame(tickID: wideWake.tick, recoveringSlot: true,
+                                         wideRetrySessionID: wideWake.session)
+            }
         }
         wakeCaptureSlot(tickID: wake)
     }
@@ -2551,7 +2570,9 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
                     }
                 }
             }
-            print("[CaptureController] Capture error: \(error.localizedDescription)")
+            let failure = error as NSError
+            let underlying = (failure.userInfo[NSUnderlyingErrorKey] as? NSError).map { " (\($0.domain) \($0.code))" } ?? ""
+            print("[CaptureController] RAW request \(requestID) failed: \(failure.domain) \(failure.code)\(underlying)")
             return
         }
 

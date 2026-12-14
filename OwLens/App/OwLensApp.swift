@@ -325,7 +325,11 @@ struct RootView: View {
             print("[LiveCopyTest] ABORT thermal=\(ProcessInfo.processInfo.thermalState.rawValue)"); return
         }
         viewModel.startRecording()
-        guard viewModel.isRecording else { print("[LiveCopyTest] ABORT start failed"); return }
+        guard viewModel.isRecording else {
+            let session = viewModel.captureController.session
+            print("[LiveCopyTest] ABORT start failed running=\(session.isRunning) interrupted=\(session.isInterrupted) active=\(viewModel.isAppActive) error=\(viewModel.errorMessage ?? "none")")
+            return
+        }
         print("[LiveCopyTest] RECORDING method=\(method)")
         for _ in 0..<seconds {
             try? await Task.sleep(for: .seconds(1))

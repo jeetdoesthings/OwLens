@@ -196,9 +196,13 @@ struct ControlsView: View {
         viewModel.controlsLocked || viewModel.isRecording || viewModel.isSaving || viewModel.isDeviceUnsupportedForLog
     }
 
-    private var leftStatusGroup: some View {
-        HStack(spacing: 6) {
-            if viewModel.isRecording {
+    private struct RecordingStatus: View {
+        @ObservedObject var clock: RecordingClock
+        let isRecording: Bool
+        let fps: String
+
+        var body: some View {
+            if isRecording {
                 // Unified Cinema Recording & Media Telemetry Capsule
                 HStack(spacing: 7) {
                     HStack(spacing: 5) {
@@ -209,14 +213,14 @@ struct ControlsView: View {
                             .font(.appFont(.bold, size: 10))
                             .foregroundColor(OwLensTheme.recordingRed)
                         VStack(spacing: 0) {
-                            Text(viewModel.recordingDuration)
+                            Text(clock.elapsed)
                                 .font(.appMono(.bold, size: 12))
                                 .foregroundColor(.white)
-                            Text("\(viewModel.selectedFPS.label) FPS")
+                            Text("\(fps) FPS")
                                 .font(.appMono(.semiBold, size: 8))
                                 .foregroundColor(OwLensTheme.textSecondary)
                                 .accessibilityLabel("Selected frame rate")
-                                .accessibilityValue("\(viewModel.selectedFPS.label) frames per second")
+                                .accessibilityValue("\(fps) frames per second")
                         }
                     }
 
@@ -227,16 +231,16 @@ struct ControlsView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "internaldrive")
                             .font(.system(size: 9, weight: .semibold))
-                        Text("REM \(viewModel.estimatedRecordTimeText)")
+                        Text("REM \(clock.remaining)")
                             .font(.appMono(.semiBold, size: 10))
                     }
-                    .foregroundColor(viewModel.remainingRecordSeconds < 60 ? OwLensTheme.recordingRed : (viewModel.remainingRecordSeconds < 180 ? OwLensTheme.amberWarning : OwLensTheme.textSecondary))
+                    .foregroundColor(clock.secondsLeft < 60 ? OwLensTheme.recordingRed : (clock.secondsLeft < 180 ? OwLensTheme.amberWarning : OwLensTheme.textSecondary))
                 }
                 .padding(.horizontal, 9)
                 .frame(height: 30)
                 .glassPanel(
                     cornerRadius: OwLensTheme.radiusCard,
-                    border: viewModel.remainingRecordSeconds < 60 ? OwLensTheme.glassBorderRed : OwLensTheme.glassBorderRed,
+                    border: OwLensTheme.glassBorderRed,
                     background: OwLensTheme.glassBaseHeavy
                 )
                 .lineLimit(1)
@@ -246,7 +250,7 @@ struct ControlsView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "internaldrive")
                         .font(.system(size: 9, weight: .medium))
-                    Text("REM \(viewModel.estimatedRecordTimeText)")
+                    Text("REM \(clock.remaining)")
                         .font(.appMono(.medium, size: 10))
                 }
                 .foregroundColor(OwLensTheme.textSecondary)
@@ -256,6 +260,13 @@ struct ControlsView: View {
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
             }
+        }
+    }
+
+    private var leftStatusGroup: some View {
+        HStack(spacing: 6) {
+            RecordingStatus(clock: viewModel.recordingClock, isRecording: viewModel.isRecording,
+                            fps: viewModel.selectedFPS.label)
 
             if viewModel.droppedFrames > 0 {
                 HStack(spacing: 4) {
