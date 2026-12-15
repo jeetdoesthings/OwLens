@@ -4,6 +4,14 @@
 
 🦉 **OwLens** is a native iOS cinema camera that captures Bayer RAW still frames and processes them on the GPU into grading-friendly 10-bit Log video, with manual camera controls.
 
+## What's new in v2.3.1
+
+- Improves RAW request timing on the iPhone 12 Pro main and telephoto cameras. Allows three preview requests to settle before recording and drains queued work at stop.
+- Reduces unnecessary preview work when the phone is hot. Keeps the recording resolution, denoise and Log processing intact.
+- Simplifies the recording timer by removing the FPS label.
+
+Four short iPhone 12 Pro trials at 2016×1512 delivered 24 distinct fps in S-Log3 and Apple Log 2 on 1× and 2×. Sustained thermal throttling can still cause repeated frames. The 0.5× camera has a lower capture ceiling.
+
 ## What's new in v2.3.0
 
 - Compact bookmark toggle below the record button remembers the last camera configuration across launches, with device-aware fallback. Turn it off to start with defaults next time, without changing the current shot.
