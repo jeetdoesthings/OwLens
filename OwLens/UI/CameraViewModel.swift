@@ -2448,20 +2448,18 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     private var cameraReadyTime: Date?
 
     func toggleRecording() {
-
-        guard isAppActive, isCameraReady, !isDeviceUnsupportedForLog, !isSaving,
-              !isSwitchingLens, !isSwitchingMic else { return }
-        // Guard against any spurious triggers during camera spin-up and initial stabilization
-        guard let readyTime = cameraReadyTime, Date().timeIntervalSince(readyTime) > 1.5 else {
-            print("[CameraViewModel] Ignored shutter toggle during camera stabilization window")
-            return
-        }
-        Haptics.notification(.success)
         if isRecording {
             stopRecording()
-        } else {
-            startRecording()
+            return
         }
+        guard isAppActive, isCameraReady, !isDeviceUnsupportedForLog, !isSaving,
+              !isSwitchingLens, !isSwitchingMic else { return }
+        guard let readyTime = cameraReadyTime, Date().timeIntervalSince(readyTime) > 1.5 else {
+            showToast("Camera starting. Tap record again in a moment.")
+            return
+        }
+        Haptics.selection()
+        startRecording()
     }
 
     func startRecording() {

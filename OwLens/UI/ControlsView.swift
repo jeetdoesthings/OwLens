@@ -81,6 +81,7 @@ struct ControlsView: View {
         }
         .opacity(viewModel.isHUDHidden ? 0 : 1)
         .allowsHitTesting(!viewModel.isHUDHidden)
+        .accessibilityHidden(viewModel.isHUDHidden)
         .onChange(of: viewModel.activePanel) { _, panel in
             if panel != .bitrate { encodingDropdown = nil }
         }
@@ -470,6 +471,12 @@ struct ControlsView: View {
                 Haptics.impact(.medium)
                 viewModel.togglePanel(.save)
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Save destination")
+            .accessibilityValue(viewModel.selectedSaveDestination.label)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { if !isTopLocked { toggleSaveDestination() } }
+            .accessibilityAction(named: "Open save settings") { if !isTopLocked { viewModel.togglePanel(.save) } }
             .disabled(isTopLocked)
             .opacity(isTopLocked ? 0.4 : 1.0)
         }
@@ -481,42 +488,42 @@ struct ControlsView: View {
         let safeLeading = ScreenGeometry.leadingPadding(in: geo)
 
         return VStack(spacing: 4) {
-            monitoringToolButton(
+            monitoringToolButton("Rec. 709 preview",
                 text: "709",
                 isActive: viewModel.showDisplayLUT
             ) {
                 viewModel.toggleDisplayLUT()
             }
 
-            monitoringToolButton(
+            monitoringToolButton("Framing grid",
                 systemName: "grid",
                 isActive: viewModel.showGrid
             ) {
                 viewModel.toggleGrid()
             }
 
-            monitoringToolButton(
+            monitoringToolButton("Horizon level",
                 systemName: "level",
                 isActive: viewModel.showLevel
             ) {
                 viewModel.toggleLevel()
             }
 
-            monitoringToolButton(
+            monitoringToolButton("Highlight zebras",
                 zebra: true,
                 isActive: viewModel.showClipping
             ) {
                 viewModel.toggleClipping()
             }
 
-            monitoringToolButton(
+            monitoringToolButton("Focus peaking",
                 systemName: "viewfinder",
                 isActive: viewModel.showFocusPeaking
             ) {
                 viewModel.toggleFocusPeaking()
             }
 
-            monitoringToolButton(
+            monitoringToolButton("Histogram and waveform",
                 systemName: "chart.xyaxis.line",
                 isActive: viewModel.showScopes
             ) {
@@ -530,6 +537,7 @@ struct ControlsView: View {
     }
 
     private func monitoringToolButton(
+        _ title: String,
         systemName: String? = nil,
         text: String? = nil,
         zebra: Bool = false,
@@ -544,7 +552,6 @@ struct ControlsView: View {
                 if zebra {
                     ZebraStripeIcon(isActive: isActive)
                         .frame(width: 17, height: 14)
-                        .accessibilityLabel("Zebra clipping")
                 } else if let text {
                     Text(text)
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -556,10 +563,11 @@ struct ControlsView: View {
             .foregroundColor(isActive ? OwLensTheme.selectedInk : OwLensTheme.textSecondary)
             .frame(width: 38, height: 38)
             .glassSelection(selected: isActive, radius: OwLensTheme.radiusCard)
+            .frame(width: 44, height: 42)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .frame(width: 44, height: 42)
+        .accessibilityLabel(title)
         .accessibilityValue(isActive ? "On" : "Off")
     }
 
@@ -1779,6 +1787,7 @@ struct ControlsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(viewModel.isSaving ? "Saving recording" : (viewModel.isRecording ? "Stop recording" : "Start recording"))
         .disabled(viewModel.isDeviceUnsupportedForLog || viewModel.isSaving ||
                   viewModel.isSwitchingLens || viewModel.isSwitchingMic)
     }
