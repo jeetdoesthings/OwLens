@@ -903,26 +903,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         // Refresh mic list and handle disconnects / connects when route changes
         NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] note in
-                guard let self else { return }
-                let reasonValue = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
-                let reason = reasonValue.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
-                self.handleAudioRouteChange(reason: reason)
-            }
-            .store(in: &cancellables)
-
-        NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.handleAudioRouteChange(reason: .newDeviceAvailable)
-            }
-            .store(in: &cancellables)
-
-        NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.handleAudioRouteChange(reason: .oldDeviceUnavailable)
-            }
+            .sink { [weak self] _ in self?.handleAudioRouteChange() }
             .store(in: &cancellables)
 
         // Handle audio interruptions (incoming phone call, alarm, Siri)
@@ -961,7 +942,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             .receive(on: DispatchQueue.main)
             .sink { [weak self] note in
                 guard let device = note.object as? AVCaptureDevice, device.hasMediaType(.audio) else { return }
-                self?.refreshAudioSources()
+                self?.handleAudioRouteChange()
             }
             .store(in: &cancellables)
 
@@ -969,7 +950,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             .receive(on: DispatchQueue.main)
             .sink { [weak self] note in
                 guard let device = note.object as? AVCaptureDevice, device.hasMediaType(.audio) else { return }
-                self?.refreshAudioSources()
+                self?.handleAudioRouteChange()
             }
             .store(in: &cancellables)
 
@@ -989,6 +970,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
                 print("[CaptureController] interrupted, reason=\(reason?.intValue ?? -1)")
                 #endif
                 self.isAppActive = false
+                self.suspendStandbyWork()
 
                 self.updateLevelMonitoring()
                 self.clockTimer?.invalidate()
@@ -1132,6 +1114,14 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         orientation == .landscapeLeft ? .landscapeLeft : .landscapeRight
     }
 
+    private func suspendStandbyWork() {
+        micRetryTask?.cancel()
+        micRetryTask = nil
+        cancelIdleCapacity()
+        storageRefreshTimer?.invalidate()
+        storageRefreshTimer = nil
+    }
+
     private func handleAppInactive() {
         persistConfiguration()
         isAppActive = false
@@ -1139,9 +1129,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         updateLevelMonitoring()
         lastFreshFrameAt.withLock { $0 = 0 }
         UIApplication.shared.isIdleTimerDisabled = false
-        cancelIdleCapacity()
-        storageRefreshTimer?.invalidate()
-        storageRefreshTimer = nil
+        suspendStandbyWork()
         clockTimer?.invalidate()
         clockTimer = nil
         // Stop tagging recording requests before stopping the camera graph.
@@ -1179,6 +1167,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         }
         guard !captureController.session.isInterrupted else {
             isAppActive = false
+            suspendStandbyWork()
             updateLevelMonitoring()
             clockTimer?.invalidate()
             clockTimer = nil
@@ -1387,6 +1376,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     }
 
     func teardownCamera() {
+        suspendStandbyWork()
         if isRecording { stopRecording() }
 
         restoreScreenBrightness()
@@ -1793,16 +1783,16 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         showToast(showDisplayLUT ? "Rec.709 Preview: ON" : "Log (Flat) Preview: ON")
     }
 
-    private func handleAudioRouteChange(reason: AVAudioSession.RouteChangeReason?) {
-        refreshAudioSources(reason: reason)
-        // Delayed secondary check to account for hardware USB descriptor enumeration latency
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.refreshAudioSources(reason: reason)
-        }
+    private func handleAudioRouteChange() {
+        guard isAppActive else { return }
+        // Handle a lost recording input immediately. Route and device notifications
+        // often arrive together, so keep just one follow-up for USB enumeration.
+        refreshAudioSources()
+        scheduleMicRefresh(delay: 350_000_000)
     }
 
-    func refreshAudioSources(reason: AVAudioSession.RouteChangeReason? = nil, duringSetup: Bool = false) {
-        guard !needsCameraRebuild, !isConfiguringCamera || duringSetup else { return }
+    func refreshAudioSources(duringSetup: Bool = false) {
+        guard isAppActive || duringSetup, !needsCameraRebuild, !isConfiguringCamera || duringSetup else { return }
         let sources = captureController.availableAudioSources()
         if audioSources != sources {
             audioSources = sources
@@ -1851,10 +1841,11 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         schedulePreferenceSave()
     }
 
-    private func scheduleMicRefresh() {
+    private func scheduleMicRefresh(delay: UInt64 = 600_000_000) {
+        guard isAppActive else { return }
         micRetryTask?.cancel()
         micRetryTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 600_000_000)
+            try? await Task.sleep(nanoseconds: delay)
             guard let self, !Task.isCancelled else { return }
             self.micRetryTask = nil
             guard self.isAppActive, self.isCameraReady else { return }
