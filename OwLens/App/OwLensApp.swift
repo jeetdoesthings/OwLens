@@ -57,8 +57,7 @@ struct RootView: View {
                             showClipping: $viewModel.showClipping,
                             showFocusPeaking: $viewModel.showFocusPeaking,
                             showDisplayLUT: viewModel.showDisplayLUT,
-                            overlayOnly: false,
-                            targetFPS: viewModel.selectedFPS.rawValue
+                            overlayOnly: false
                         )
                         .allowsHitTesting(true)
                         .ignoresSafeArea()
@@ -348,33 +347,6 @@ struct RootView: View {
     #endif
 
     // MARK: - Focus Reticle View
-
-    private var falseColorLegend: some View {
-        let bands: [(String, Color)] = [
-            ("<5", Color(red: 0.38, green: 0.10, blue: 0.65)),
-            ("5–15", Color(red: 0.10, green: 0.35, blue: 0.95)),
-            ("15–40", .gray),
-            ("40–50", Color(red: 0.10, green: 0.80, blue: 0.35)),
-            ("50–60", Color(red: 0.95, green: 0.42, blue: 0.70)),
-            ("60–80", .gray),
-            ("80–95", Color(red: 1, green: 0.85, blue: 0.08)),
-            ("95+", Color(red: 1, green: 0.12, blue: 0.12))
-        ]
-        return HStack(spacing: 5) {
-            Text(viewModel.showDisplayLUT ? "709 IRE" : "LOG IRE")
-                .font(.appMono(.bold, size: 8))
-            ForEach(bands, id: \.0) { band in
-                VStack(spacing: 2) {
-                    RoundedRectangle(cornerRadius: 1).fill(band.1).frame(width: 24, height: 5)
-                    Text(band.0).font(.appMono(.medium, size: 7))
-                }
-            }
-        }
-        .foregroundColor(.white)
-        .padding(5)
-        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
-        .accessibilityLabel("False color exposure scale")
-    }
 
     private var cinemaFocusReticle: some View {
         let reticleColor = Color.white

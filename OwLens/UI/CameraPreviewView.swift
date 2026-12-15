@@ -96,7 +96,6 @@ struct CameraPreviewView: UIViewRepresentable {
     @Binding var showFocusPeaking: Bool
     var showDisplayLUT: Bool = false
     var overlayOnly: Bool = false
-    var targetFPS: Double = 24.0
     var falseColor: Bool = false
     var zebraThreshold: Int = 100
     var peakingColor: String = "Green"

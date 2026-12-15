@@ -638,12 +638,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     nonisolated(unsafe) private var accumulatedAudioPeaks = SIMD2<Float>(repeating: 0)
     nonisolated(unsafe) private var accumulatedAudioChannels = 0
 
-    @Published var currentTimeString: String = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        f.locale = Locale(identifier: "en_US_POSIX")
-        return f.string(from: Date())
-    }()
     @Published var batteryLevel: Float = {
         UIDevice.current.isBatteryMonitoringEnabled = true
         let raw = UIDevice.current.batteryLevel
@@ -665,14 +659,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     }
     private var recordingEnergySample: RecordingEnergySample?
 
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter
-    }()
-    private var clockTimer: Timer?
-
     // MARK: - HUD State & Toast Notifications
     @Published var isHUDHidden: Bool = false {
         didSet {
@@ -681,12 +667,9 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             hudHiddenState.withLock { $0 = hidden }
             syncStorageMonitor()
             if isHUDHidden {
-                clockTimer?.invalidate()
-                clockTimer = nil
                 audioMonitor.reset()
             } else {
-                updateCurrentTime()
-                if isAppActive { updateBatteryStatus(); scheduleClockTick(); refreshIdleCapacity() }
+                if isAppActive { updateBatteryStatus(); refreshIdleCapacity() }
             }
         }
     }
@@ -836,7 +819,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         showScopesUnsafe = showScopes && !isHUDHidden
         captureController.setWindNoiseRemovalEnabled(false)
         captureController.setAudioZoomEnabled(false)
-        startClockAndBatteryMonitoring()
+        startBatteryMonitoring()
         loadFilesFolderBookmark()
         preferences.save() // Drop retired Build 45 preferences without touching recordings or preset data.
         UserDefaults.standard.set(true, forKey: "OwLens.HapticsEnabled")
@@ -973,8 +956,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
                 self.suspendStandbyWork()
 
                 self.updateLevelMonitoring()
-                self.clockTimer?.invalidate()
-                self.clockTimer = nil
                 self.lastFreshFrameAt.withLock { $0 = 0 }
                 if self.isRecording { self.stopRecording() }
                 self.frameBuffer.flush()
@@ -1130,8 +1111,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         lastFreshFrameAt.withLock { $0 = 0 }
         UIApplication.shared.isIdleTimerDisabled = false
         suspendStandbyWork()
-        clockTimer?.invalidate()
-        clockTimer = nil
         // Stop tagging recording requests before stopping the camera graph.
         if isRecording { stopRecording() }
         restoreScreenBrightness()
@@ -1148,8 +1127,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         UIApplication.shared.isIdleTimerDisabled = true
         UIDevice.current.isBatteryMonitoringEnabled = true
         updateBatteryStatus()
-        updateCurrentTime()
-        scheduleClockTick()
         refreshIdleCapacity()
         syncStorageMonitor()
         // Never restart the capture/audio graph while a recording tail or
@@ -1169,8 +1146,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             isAppActive = false
             suspendStandbyWork()
             updateLevelMonitoring()
-            clockTimer?.invalidate()
-            clockTimer = nil
             pendingSessionResume = true
             return
         }
@@ -1445,64 +1420,23 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
     }
 
-    private func startClockAndBatteryMonitoring() {
+    private func startBatteryMonitoring() {
         UIDevice.current.isBatteryMonitoringEnabled = true
         updateBatteryStatus()
-        updateCurrentTime()
 
-        // Hardware PMU needs a cycle after enabling battery monitoring to populate true level
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            self?.updateBatteryStatus()
+        // Retry only if the initial device reading was unavailable.
+        if batteryLevel < 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, self.isAppActive, self.batteryLevel < 0 else { return }
+                self.updateBatteryStatus()
+            }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.updateBatteryStatus()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            self?.updateBatteryStatus()
-        }
-
         NotificationCenter.default.publisher(for: UIDevice.batteryLevelDidChangeNotification)
             .sink { [weak self] _ in self?.updateBatteryStatus() }
             .store(in: &cancellables)
         NotificationCenter.default.publisher(for: UIDevice.batteryStateDidChangeNotification)
             .sink { [weak self] _ in self?.updateBatteryStatus() }
             .store(in: &cancellables)
-        NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self, self.isAppActive, !self.isHUDHidden else { return }
-                self.updateCurrentTime()
-                self.scheduleClockTick()
-            }
-            .store(in: &cancellables)
-        scheduleClockTick()
-    }
-
-    // The HUD displays minutes, not seconds. Battery notifications handle
-    // changes; the minute tick also refreshes battery as a fallback.
-    private func scheduleClockTick() {
-        clockTimer?.invalidate()
-        clockTimer = nil
-        guard isAppActive, !isHUDHidden else { return }
-        let nextMinute = (floor(Date().timeIntervalSince1970 / 60) + 1) * 60
-        let timer = Timer(fire: Date(timeIntervalSince1970: nextMinute), interval: 0, repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isAppActive, !self.isHUDHidden else { return }
-                self.updateCurrentTime()
-                self.updateBatteryStatus()
-                self.scheduleClockTick()
-            }
-        }
-        timer.tolerance = 0.25
-        RunLoop.main.add(timer, forMode: .common)
-        clockTimer = timer
-    }
-
-    private func updateCurrentTime() {
-        let formatted = Self.timeFormatter.string(from: Date())
-        if currentTimeString != formatted {
-            currentTimeString = formatted
-        }
     }
 
     private func updateBatteryStatus() {

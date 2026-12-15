@@ -277,17 +277,6 @@ struct ControlsView: View {
         }
     }
 
-    private var timeIndicator: some View {
-        Text(viewModel.currentTimeString)
-            .font(.appMono(.bold, size: 10))
-            .foregroundColor(OwLensTheme.textPrimary)
-            .padding(.horizontal, 7)
-            .frame(height: 30)
-            .glassPanel(cornerRadius: OwLensTheme.radiusCard)
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-    }
-
     private var batteryIndicator: some View {
         let level = viewModel.batteryLevel
         let isCharging = viewModel.isBatteryCharging
