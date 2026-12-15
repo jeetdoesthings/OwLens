@@ -169,3 +169,20 @@ After the bounded stop drain, Xcode 27.3 optimized device tests used the default
 | S-Log3 | 2× | 485 | 24 | 100.57 | serious → serious |
 
 After removing instrumentation, 14 device tests passed including the 104 packed and RGBA comparisons against the frozen Build 67 reference. The fused candidate took 18.45 vs 15.90 ms for S-Log3 and 19.57 vs 16.35 ms for Apple Log 2 at the actual unbinned geometry. Kept the production shader. Signed Release 2.3.0 (69) installed. The short trials do not establish sustained thermal performance.
+
+### 2026-12-15 — Build 70 candidate, source deb017d
+
+Published v2.3.1 (69) from 83b4dfd before starting this pass. The downloaded unsigned IPA matched SHA-256 d7a64383b5dada5dc60842b31ed9af8ef101ac46e48b656019933f9cc3c779be.
+
+| Phase | Work | Evidence |
+| --- | --- | --- |
+| 1 | Coalesce idle capacity checks on a utility task. Cancel stale reads before recording preflight. | Release compiled. Recording preflight retains its synchronous capacity check. |
+| 2 | Suspend idle polling during recording, export and hidden HUD. Avoid scheduling hidden recording telemetry. | Release compiled. All 16 idle-monitor state combinations passed. Battery savings remain unmeasured. |
+| 3 | Merge duplicate audio-device notifications, cancel delayed rechecks and suspend timers on interruption. | Release compiled. Microphone preference, audio timestamp, storage and recovery tests passed. Hardware route changes remain unverified. |
+| 4 | Expand monitoring tap targets inside existing frames, name controls for VoiceOver and explain startup delays. | Release compiled. Manual touch and VoiceOver checks remain open. |
+| 5 | Remove unrendered clock and legend, unused preview argument and redundant battery reads. | Release compiled. No source changes under Capture, Processing or Encoding compared with v2.3.1. |
+| 6 | Clean signed Release, separate unsigned package, app and widget checks, full iPhone test suite. | 49 passed, 0 failed, 1 skipped. The independent Build 60 crop comparison needs its original library. 104 exact packed and RGBA comparisons passed on the phone against Build 67, and another 104 on Mac against the Build 67 source. |
+
+Two live checks saw the app resign active before a recording began. The logs showed a 24 fps sensor lock followed by capture shutdown. Neither attempt produced a clip. The signed Release was installed and queried as 2.3.2 (70). The unsigned candidate SHA-256 is 8c2824dfdb2938f635e64e9c714cfb853947aa643076547a24fc6beed9e4f355.
+
+Keep the candidate separate from the public release until foreground recording, repeated stops and lens switches, thermal endurance and real-world export checks are complete. Check original file timestamps and CAMM packets with Tools/inspect-recording.swift and Tools/inspect-camm.py. Compare battery usage unplugged under matched brightness, temperature, scene, duration and lens. Earlier build 69 results remain specific to that build.
