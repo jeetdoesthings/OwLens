@@ -1041,6 +1041,12 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             }
             .store(in: &cancellables)
 
+        captureController.previewRequestInterval = { [weak self] in
+            guard let self else { return 0 }
+            let thermal = self.monitoringThermalState.withLock { $0 }
+            let precision = self.clippingPreviewEnabled.withLock { $0 } || self.peakingPreviewEnabled.withLock { $0 }
+            return Self.monitoringIntervals(recording: false, thermal: thermal, precision: precision).preview
+        }
         captureController.onRawFrameData = { [weak self] frameData in
             self?.handleIncomingFrame(frameData)
         }
@@ -2510,13 +2516,21 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             return
         }
 
+        let paceStartup = usesPacedCapture
+        if paceStartup { captureController.setPreviewDraining(true) }
         wasControlsLockedBeforeRecording = controlsLocked
         wasAutoWBBeforeRecording = isAutoWhiteBalanceEnabled
         wasAutoFocusBeforeRecording = isAutoFocus
 
         persistConfiguration()
         if !controlsLocked {
-            lockControls()
+            if paceStartup {
+                // The running preview already owns the requested manual settings.
+                // Lock only automatic modes below, without resubmitting exposure or WB.
+                controlsLocked = true
+            } else {
+                lockControls()
+            }
         }
 
         // ProRes hardware encoding is strictly supported for standard 16:9 broadcast dimensions (1080p).
@@ -2653,6 +2667,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             let capsLine = capabilities?.diagnosticSummary ?? ""
             print("[CameraViewModel] Recording start \(selectedFormat.width)x\(selectedFormat.height) CFR \(selectedFPS.label) \(writerCodec.displayName) orientation=\(recordOrientation.rawValue)\n\(capsLine)")
         } catch {
+            if paceStartup { captureController.setPreviewDraining(false) }
             errorMessage = "Record failed: \(error.localizedDescription)"
             print("[CameraViewModel] Failed to start recording: \(error)")
             if !wasControlsLockedBeforeRecording { unlockControls() }
@@ -2699,6 +2714,12 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         }
     }
 
+    private var usesPacedCapture: Bool {
+        captureController.activeDevice.map {
+            CaptureController.supportsReadinessPacing(hardware: capabilities?.machineIdentifier ?? "", lens: $0.deviceType)
+        } ?? false
+    }
+
     func stopRecording() {
         guard isRecording, !isSaving else { return }
 
@@ -2712,7 +2733,8 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         recordingTimer?.invalidate()
         recordingTimer = nil
         statusText = "Saving…"
-        captureController.setRecordingMode(false)
+        let drainTail = isAppActive && usesPacedCapture
+        captureController.setRecordingMode(false, drainTail: drainTail)
 
         saveBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "OwLens-FinalizeRecording") { [weak self] in
             Task { @MainActor [weak self] in
@@ -2724,14 +2746,30 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         // completion so a frame already entering Metal isn't missed.
         let audioTailGrace: DispatchTimeInterval = isAudioMutedUnsafe ? .milliseconds(0) : .milliseconds(120)
         let rawTailGrace: DispatchTimeInterval = isAppActive ? .milliseconds(250) : .milliseconds(0)
+        let controller = drainTail ? captureController : nil
+        let deadline = DispatchTime.now() + .seconds(1)
         processQueue.asyncAfter(deadline: .now() + rawTailGrace) { [self] in
-            processLock.withLock { isRecordingUnsafe = false }
-            submittedRecordingWork.notify(queue: recordingQueue) {
-                // Audio delivery can lag behind the last video exposure. Keep
-                // accepting timestamped packets while submitted video drains.
-                self.recordingQueue.asyncAfter(deadline: .now() + audioTailGrace) {
-                    self.finishSubmittedRecording(energyReport: energyReport)
-                }
+            drainRecordingTail(controller, until: deadline, audioGrace: audioTailGrace, energy: energyReport)
+        }
+    }
+
+    // Run on processQueue. An empty Metal group alone does not mean that all
+    // tagged exposures have reached the GPU. Allow callbacks and queued work
+    // to drain without blocking this queue or waiting forever on a camera reset.
+    nonisolated private func drainRecordingTail(_ controller: CaptureController?, until deadline: DispatchTime,
+                                                audioGrace: DispatchTimeInterval, energy: [String: String]) {
+        if let controller, isAppActive, DispatchTime.now() < deadline,
+           controller.hasPendingRAWDelivery || frameBuffer.currentCount > 0 {
+            processQueue.asyncAfter(deadline: .now() + .milliseconds(10)) { [self] in
+                drainRecordingTail(controller, until: deadline, audioGrace: audioGrace, energy: energy)
+            }
+            return
+        }
+        processLock.withLock { isRecordingUnsafe = false }
+        controller?.setPreviewDraining(false)
+        submittedRecordingWork.notify(queue: recordingQueue) { [self] in
+            recordingQueue.asyncAfter(deadline: .now() + audioGrace) { [self] in
+                finishSubmittedRecording(energyReport: energy)
             }
         }
     }

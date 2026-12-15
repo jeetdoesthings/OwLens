@@ -199,7 +199,6 @@ struct ControlsView: View {
     private struct RecordingStatus: View {
         @ObservedObject var clock: RecordingClock
         let isRecording: Bool
-        let fps: String
 
         var body: some View {
             if isRecording {
@@ -212,16 +211,9 @@ struct ControlsView: View {
                         Text("REC")
                             .font(.appFont(.bold, size: 10))
                             .foregroundColor(OwLensTheme.recordingRed)
-                        VStack(spacing: 0) {
-                            Text(clock.elapsed)
-                                .font(.appMono(.bold, size: 12))
-                                .foregroundColor(.white)
-                            Text("\(fps) FPS")
-                                .font(.appMono(.semiBold, size: 8))
-                                .foregroundColor(OwLensTheme.textSecondary)
-                                .accessibilityLabel("Selected frame rate")
-                                .accessibilityValue("\(fps) frames per second")
-                        }
+                        Text(clock.elapsed)
+                            .font(.appMono(.bold, size: 12))
+                            .foregroundColor(.white)
                     }
 
                     Rectangle()
@@ -265,8 +257,7 @@ struct ControlsView: View {
 
     private var leftStatusGroup: some View {
         HStack(spacing: 6) {
-            RecordingStatus(clock: viewModel.recordingClock, isRecording: viewModel.isRecording,
-                            fps: viewModel.selectedFPS.label)
+            RecordingStatus(clock: viewModel.recordingClock, isRecording: viewModel.isRecording)
 
             if viewModel.droppedFrames > 0 {
                 HStack(spacing: 4) {

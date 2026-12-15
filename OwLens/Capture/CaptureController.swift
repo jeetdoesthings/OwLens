@@ -90,6 +90,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     // All deadlines and retry scheduling belong exclusively to captureQueue.
     private var wideTickStartedAt: UInt64 = 0
     private var lastWideSubmissionAt: UInt64 = 0
+    private var latestWideExposure: Double? // captureLock, sensor timestamp in host seconds
     private let captureQueue = DispatchQueue(label: "raw.capture.queue", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "raw.audio.queue", qos: .userInitiated)
 
@@ -175,6 +176,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         captureLock.withLock { currentRecordingSessionID }
     }
 
+    var previewRequestInterval: (@Sendable () -> Double)?
     var onRawFrameData: ((RawFrameData) -> Void)?
     var onAudioSample: ((CMSampleBuffer) -> Void)?
     var onManualExposureFailure: (@Sendable (String) -> Void)?
@@ -1861,10 +1863,24 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    // Pause preview submissions during writer setup. Existing sensor requests
+    // finish normally. No recording or audio timestamps are retimed.
+    private var drainingPreview = false
+    private static let previewFlushCount = 3
+    private var previewLeadIn = 0
+
+    var hasPendingRAWDelivery: Bool {
+        captureLock.withLock { !activeCaptureIDs.isEmpty }
+    }
+
+    func setPreviewDraining(_ draining: Bool) {
+        captureQueue.sync { drainingPreview = draining }
+    }
+
     /// Adjust capture pipeline behavior for recording.
     /// Maintains a deep pipeline so sensor exposure and RAW delivery overlap.
     /// Must be called from the main thread.
-    func setRecordingMode(_ recording: Bool, onStarted: (@Sendable (UInt64) -> Void)? = nil) {
+    func setRecordingMode(_ recording: Bool, drainTail: Bool = false, onStarted: (@Sendable (UInt64) -> Void)? = nil) {
         // Serialize session tagging and ID publication with RAW submissions.
         captureQueue.sync {
         captureLock.withLock {
@@ -1929,6 +1945,13 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             }
         }
             // Publish the writer's session ID before the capture queue is released.
+            drainingPreview = !recording && drainTail
+            previewLeadIn = 0
+            if recording, let camera = device,
+               Self.supportsReadinessPacing(hardware: hardwareModel, lens: camera.deviceType) {
+                // Flush the buffered exposures from before the writer started.
+                previewLeadIn = Self.previewFlushCount
+            }
             if recording { onStarted?(captureLock.withLock { currentRecordingSessionID }) }
         }
     }
@@ -2035,6 +2058,17 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Keep the request away from the boundary between adjacent sensor frames.
+    /// Use phase modulo one period because RAW callbacks can arrive several frames late.
+    static func phaseCorrection(now: Double, exposure: Double?, interval: Double) -> Double {
+        guard let exposure, interval.isFinite, interval > 0, now.isFinite, exposure.isFinite,
+              now >= exposure, now - exposure < 6 * interval else { return 0 }
+        let phase = (now - exposure).truncatingRemainder(dividingBy: interval)
+        let offset = (interval * 0.48 - phase).remainder(dividingBy: interval)
+        guard abs(offset) > 0.001 else { return 0 }
+        return min(0.002, max(-0.002, offset))
+    }
+
     // MARK: - Continuous RAW Capture Loop
 
     private func startFrameTimer() {
@@ -2050,7 +2084,9 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         captureLock.withLock {
             pendingSlotWakeTick = nil
             pendingWideWake = nil
+            latestWideExposure = nil
         }
+        let trackPhase = Self.supportsReadinessPacing(hardware: hardwareModel, lens: camera.deviceType)
         nextUltraWideCaptureAt = .now()
         ultraWidePhaseDeadline = nextUltraWideCaptureAt
         wideTickStartedAt = 0
@@ -2071,6 +2107,16 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                     ? self.nextUltraWideCaptureAt : now + self.minFrameInterval
                 self.captureTimer?.schedule(deadline: deadline, leeway: .nanoseconds(500_000))
                 guard now >= self.nextUltraWideCaptureAt else { return }
+            }
+            if trackPhase {
+                if self.drainingPreview { return }
+                let exposure = self.captureLock.withLock { self.latestWideExposure }
+                let correction = Self.phaseCorrection(now: CACurrentMediaTime(), exposure: exposure,
+                                                      interval: self.minFrameInterval)
+                if correction != 0 {
+                    self.captureTimer?.schedule(deadline: .now() + (self.minFrameInterval + correction),
+                                                repeating: self.minFrameInterval, leeway: .microseconds(250))
+                }
             }
             self.captureTickID &+= 1
             self.wideTickStartedAt = DispatchTime.now().uptimeNanoseconds
@@ -2122,6 +2168,14 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         let gateWide = wideRecordingID != 0
         let now = DispatchTime.now().uptimeNanoseconds
         let period = UInt64(minFrameInterval * 1_000_000_000)
+        if measureWide && !gateWide, let limit = previewRequestInterval?(), limit > 0,
+           now < lastWideSubmissionAt + UInt64(limit * 1_000_000_000) {
+            // Avoid acquiring and copying RAW buffers the hot preview would discard.
+            return
+        }
+        if previewLeadIn == Self.previewFlushCount && captureLock.withLock({ !activeCaptureIDs.isEmpty }) {
+            return
+        }
         if let retryID = wideRetrySessionID {
             guard gateWide, retryID == wideRecordingID else { return }
             let inWindow = now <= wideTickStartedAt + period * 3 / 4
@@ -2148,7 +2202,8 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             }
             let sensorBusy = sensorActiveIDs.count >= sensorLimit
             let ispBusy = activeCaptureIDs.count >= maxISPInFlight
-            let readinessBlocked = gateWide && !ready
+            let readinessBlocked = measureWide && !ready
+
             if sensorBusy || ispBusy || readinessBlocked || tooSoon {
                 if isRecordingMode && !recoveringSlot {
                     if sensorBusy { recordingSensorBusyTicks += 1 }
@@ -2190,7 +2245,9 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             _ = activeCaptureIDs.insert(settings.uniqueID)
             _ = sensorActiveIDs.insert(settings.uniqueID)
             shotStates[settings.uniqueID] = shot
-            if isRecordingMode && currentRecordingSessionID > 0 {
+            if previewLeadIn > 0 {
+                previewLeadIn -= 1
+            } else if isRecordingMode && currentRecordingSessionID > 0 {
                 captureSessionIDs[settings.uniqueID] = currentRecordingSessionID
                 recordingCaptureRequests += 1
                 recordingSensorLimit = sensorLimit
@@ -2587,7 +2644,9 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
         let photoTime = photo.timestamp
         let photoWidth = CVPixelBufferGetWidth(systemBuffer)
         let photoHeight = CVPixelBufferGetHeight(systemBuffer)
+        let trackPhase = Self.supportsReadinessPacing(hardware: hardwareModel, lens: camera.deviceType)
         let recordingFrame = captureLock.withLock {
+            if trackPhase, photoTime.isNumeric { latestWideExposure = photoTime.seconds }
             if captureSessionIDs[requestID] == recordingSessionCounter {
                 recordingPhotoCallbacks += 1
                 recordingRawWidth = photoWidth

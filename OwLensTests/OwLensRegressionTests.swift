@@ -169,6 +169,39 @@ final class OwLensRegressionTests: XCTestCase {
         XCTAssertFalse(CaptureController.supportsReadinessPacing(hardware: "iPhone15,2", lens: .builtInTelephotoCamera))
     }
 
+    func testWidePhaseCorrection() {
+        let period = 1.0 / 24
+        func correction(_ age: Double) -> Double {
+            CaptureController.phaseCorrection(now: 100, exposure: 100 - age, interval: period)
+        }
+        XCTAssertEqual(correction(0.48 * period), 0)
+        XCTAssertEqual(correction(3.48 * period), 0)
+        XCTAssertEqual(correction(1.3 * period), 0.002)
+        XCTAssertEqual(correction(1.85 * period), -0.002)
+        // A frame boundary is closer across the wrap than in the current cycle.
+        XCTAssertEqual(correction(1.995 * period), 0.002)
+        XCTAssertEqual(correction(7 * period), 0)
+        XCTAssertEqual(correction(-0.001), 0)
+        XCTAssertEqual(correction(.nan), 0)
+        XCTAssertEqual(CaptureController.phaseCorrection(now: 0, exposure: nil, interval: period), 0)
+        XCTAssertEqual(CaptureController.phaseCorrection(now: 1, exposure: 0, interval: 0), 0)
+    }
+
+    func testWidePhaseTracksSensorClock() {
+        let period = 1.0 / 24
+        // Exercise every starting millisecond against the measured sensor drift.
+        for offset in 0...41 {
+            var age = period + Double(offset) / 1000
+            for _ in 0..<1440 {
+                let adjustment = CaptureController.phaseCorrection(now: age, exposure: 0, interval: period)
+                XCTAssertTrue(abs(adjustment) <= 0.002)
+                age += period + adjustment - 0.041660
+            }
+            let phase = age.truncatingRemainder(dividingBy: period)
+            XCTAssertTrue(abs(phase - 0.48 * period) < 0.0011)
+        }
+    }
+
     func testWideCaptureRetryIsBoundedAndSpaced() {
         let t: UInt64 = 1_000_000_000
         let period: UInt64 = 40_000_000

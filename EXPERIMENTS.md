@@ -148,3 +148,24 @@ S-Log3 2016×1512, manual 180°, 24 fps lock checked on every submission, 100 Mb
 | 2× two slots, timer retry | 486 | 0 | 486 | 2 | 23.902 |
 
 Request limits alone did not satisfy the cadence test. The 2× trial needed 668 retry attempts. The next revision wakes blocked requests from sensor release, bounds retries by tick and session, isolates the recording clock and fetches capacity asynchronously. This revision compiled but remains unverified in live capture after audio activation and app interruptions. All four initial test clips were verified and removed. Tools/record-test.sh now rejects all four reports. Require new clean runs with -OwLensTestDefaults on main and -OwLensTestDefaults -OwLensTestTelephoto on telephoto, then repeat with -OwLensSustainedTest. Keep the 0.5× request policy unchanged.
+
+### 2026-12-15 — iPhone 12 Pro wide and telephoto capture timing
+
+The first RAW response sometimes carried an exposure from before the writer started. A timer running at exactly 1/24 second also drifted against the measured sensor period of approximately 41.66 ms. Both produced missing exposures even on runs with zero AVFoundation errors.
+
+On iPhone13,3 wide and telephoto, keep the hardware duration lock and adjust the phase of request submission against photo timestamps. Ignore invalid and stale timestamps. Target 20 ms into the period with a 1 ms deadband and at most 2 ms correction per tick. Pause standby requests while preparing the writer, avoid reapplying manual settings at the transition, let previous deliveries finish, and use three preview requests before tagging recorded exposures. This costs approximately 125 ms of lead-in plus setup and any outstanding delivery delay. Stop preview requests during the recording tail and give pending RAW and queued frames up to one second total to reach processing before closing submissions. Keep the original drain behavior on other lenses and devices.
+
+A first pair of optimized device tests with the new start timing, before extending the stop drain, locked 24 fps throughout. S-Log3, 2016×1512, HEVC Main10, 100 Mbps target, 180° shutter, default denoise. Wide recorded 849 fresh frames in 35.375 seconds at 100.54 Mbps. Telephoto recorded 848 in 35.333 seconds at 100.57 Mbps. Neither had capture errors, exposure gaps, holds or drops. Audio started together with video and ended within one 48 kHz sample. The storage estimate blocked 60-second runs.
+
+Severe thermal throttling remains a limit. Subsequent 35-second Apple Log 2 trials under escalating or serious pressure delivered 19.43 and 18.51 fresh fps. The RAW ring overflowed 163 and 195 times. A longer stop drain cannot recover already discarded frames. These runs changed both temperature and curve, so they do not isolate the cost of Apple Log 2. No shader, bitrate, binning, denoise or resolution change was made to mask overload.
+
+After the bounded stop drain, Xcode 27.3 optimized device tests used the default recording path and temporary DEBUG tracing and cleanup. Each run confirmed both 24 fps duration limits and zero unlocked requests. All four clips had zero exposure gaps, holds, camera errors, queue drops and writer drops. Each original had 10-bit HEVC at 2016×1512 with audio starting at video start and ending one 48 kHz sample earlier. Only verified benchmark recordings were removed.
+
+| Profile | Lens | Fresh frames | Unique fps | Mbps | Thermal start → end |
+| --- | --- | --- | --- | --- | --- |
+| Apple Log 2 | 2× | 484 | 24 | 100.39 | nominal → nominal |
+| Apple Log 2 | 1× | 481 | 24 | 100.25 | nominal → fair |
+| S-Log3 | 1× | 483 | 24 | 100.85 | fair → serious |
+| S-Log3 | 2× | 485 | 24 | 100.57 | serious → serious |
+
+After removing instrumentation, 14 device tests passed including the 104 packed and RGBA comparisons against the frozen Build 67 reference. The fused candidate took 18.45 vs 15.90 ms for S-Log3 and 19.57 vs 16.35 ms for Apple Log 2 at the actual unbinned geometry. Kept the production shader. Signed Release 2.3.0 (69) installed. The short trials do not establish sustained thermal performance.
