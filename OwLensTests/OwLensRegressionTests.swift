@@ -8,6 +8,15 @@ import simd
 @testable import OwLens
 
 final class OwLensRegressionTests: XCTestCase {
+    func testIdleMonitorIsOnlyActiveForVisibleStandby() {
+        for flags in 0..<16 {
+            XCTAssertEqual(CameraViewModel.needsIdleMonitor(active: flags & 1 != 0,
+                                                            hidden: flags & 2 != 0,
+                                                            recording: flags & 4 != 0,
+                                                            saving: flags & 8 != 0), flags == 1)
+        }
+    }
+
     func testRecordingProgressExcludesHolds() {
         typealias Progress = VideoWriter.RecordingProgress
         XCTAssertNil(Progress(duration: 0, uniqueFrames: 0).uniqueFPS)

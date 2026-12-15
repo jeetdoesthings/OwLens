@@ -470,7 +470,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         didSet {
             if isCameraReady {
                 refreshIdleCapacity()
-                startStorageMonitor()
+                syncStorageMonitor()
             }
         }
     }
@@ -679,13 +679,14 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             showScopesUnsafe = showScopes && !isHUDHidden
             let hidden = isHUDHidden
             hudHiddenState.withLock { $0 = hidden }
+            syncStorageMonitor()
             if isHUDHidden {
                 clockTimer?.invalidate()
                 clockTimer = nil
                 audioMonitor.reset()
             } else {
                 updateCurrentTime()
-                if isAppActive { updateBatteryStatus(); scheduleClockTick() }
+                if isAppActive { updateBatteryStatus(); scheduleClockTick(); refreshIdleCapacity() }
             }
         }
     }
@@ -1098,7 +1099,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         rememberLandscapeOrientation()
 
         refreshIdleCapacity()
-        startStorageMonitor()
+        syncStorageMonitor()
     }
 
     var viewfinderOrientation: UIInterfaceOrientation {
@@ -1162,7 +1163,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         updateCurrentTime()
         scheduleClockTick()
         refreshIdleCapacity()
-        startStorageMonitor()
+        syncStorageMonitor()
         // Never restart the capture/audio graph while a recording tail or
         // Photos transaction still owns the previous session.
         if isSaving {
@@ -2651,6 +2652,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
                 }
             }
             isRecording = true
+            syncStorageMonitor()
             beginRecordingEnergySample()
             UIApplication.shared.isIdleTimerDisabled = true
             frameCount = 0
@@ -2846,6 +2848,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         zoomMonitor.isZoomFrozen = false
         pinchStartZoom = zoomFactor
         isSaving = false
+        syncStorageMonitor()
         UIApplication.shared.isIdleTimerDisabled = isAppActive
         recordingStartTime = nil
         releaseSaveBackgroundTime()
@@ -3385,7 +3388,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     // Multiple preference setters can fire during a single launch or lens change.
     // Read disk capacity once off the UI thread and use the latest settings on return.
     private func refreshIdleCapacity() {
-        guard isAppActive, !isRecording, idleCapacityTask == nil else { return }
+        guard isAppActive, !isRecording, !isSaving, !isHUDHidden, idleCapacityTask == nil else { return }
         idleCapacityTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
             let bytes = await Task.detached(priority: .utility) {
@@ -3433,8 +3436,19 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         if recordingClock.remaining != formattedTime { recordingClock.remaining = formattedTime }
     }
 
-    private func startStorageMonitor() {
-        storageRefreshTimer?.invalidate()
+    nonisolated static func needsIdleMonitor(active: Bool, hidden: Bool, recording: Bool, saving: Bool) -> Bool {
+        active && !hidden && !recording && !saving
+    }
+
+    private func syncStorageMonitor() {
+        guard Self.needsIdleMonitor(active: isAppActive, hidden: isHUDHidden,
+                                    recording: isRecording, saving: isSaving) else {
+            cancelIdleCapacity()
+            storageRefreshTimer?.invalidate()
+            storageRefreshTimer = nil
+            return
+        }
+        guard storageRefreshTimer == nil else { return }
         storageRefreshTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isAppActive, !self.isRecording else { return }
@@ -3736,7 +3750,9 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
                 }
             }
         }
-        guard updateHUD else { return }
+        // Recording locks WB. A hidden recording HUD has no telemetry consumer.
+        // Standby still needs automatic WB updates even with the HUD hidden.
+        guard updateHUD, !(recording && hudHiddenState.withLock({ $0 })) else { return }
         let drops = frameBuffer.droppedCount
         let kelvin = frameData.kelvin
         let tint = frameData.tint
