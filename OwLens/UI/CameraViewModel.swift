@@ -209,7 +209,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
                 }
             }
             if preferences.audioCodec != oldValue.audioCodec {
-                updateStorageEstimate()
+                refreshIdleCapacity()
                 persistConfiguration()
                 schedulePreferenceSave()
             }
@@ -251,7 +251,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             if selectedFormat == .openGate && (selectedCodec == .proRes422 || selectedCodec == .proRes422HQ) {
                 selectedCodec = .hevc
             }
-            updateStorageEstimate()
+            refreshIdleCapacity()
             refreshStatusLine()
         }
     }
@@ -264,14 +264,14 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             // We just need to refresh limits and push the new duration to hardware.
             seedControlRanges()
             if isCameraReady { applyManualExposureAndWB() }
-            updateStorageEstimate()
+            refreshIdleCapacity()
             refreshStatusLine()
         }
     }
     @Published var selectedBitrate: BitratePreset = RecordingFormat.openGate.suggestedBitratePreset {
         didSet {
             guard !controlsLocked else { return }
-            updateStorageEstimate()
+            refreshIdleCapacity()
             refreshStatusLine()
         }
     }
@@ -282,7 +282,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
                 // ProRes hardware encoding is strictly supported for 16:9 on iOS
                 selectedFormat = .hd169
             }
-            updateStorageEstimate()
+            refreshIdleCapacity()
             refreshStatusLine()
         }
     }
@@ -296,7 +296,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         }
     }
     @Published private(set) var selectedSaveDestination: VideoSaveDestination = .photos {
-        didSet { updateStorageEstimate() }
+        didSet { refreshIdleCapacity() }
     }
     @Published var audioSources: [AudioSourceOption] = []
     @Published private(set) var selectedAudioSource: AudioSourceOption = .none {
@@ -469,7 +469,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     @Published private(set) var isCameraReady = false {
         didSet {
             if isCameraReady {
-                updateStorageEstimate()
+                refreshIdleCapacity()
                 startStorageMonitor()
             }
         }
@@ -500,6 +500,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     var remainingRecordSeconds: Int { recordingClock.secondsLeft }
     private var recordingCapacityTask: Task<Void, Never>?
 
+    private var idleCapacityTask: Task<Void, Never>?
     private var storageRefreshTimer: Timer?
 
 
@@ -1096,7 +1097,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             .store(in: &cancellables)
         rememberLandscapeOrientation()
 
-        updateStorageEstimate()
+        refreshIdleCapacity()
         startStorageMonitor()
     }
 
@@ -1137,6 +1138,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         updateLevelMonitoring()
         lastFreshFrameAt.withLock { $0 = 0 }
         UIApplication.shared.isIdleTimerDisabled = false
+        cancelIdleCapacity()
         storageRefreshTimer?.invalidate()
         storageRefreshTimer = nil
         clockTimer?.invalidate()
@@ -1159,7 +1161,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         updateBatteryStatus()
         updateCurrentTime()
         scheduleClockTick()
-        updateStorageEstimate()
+        refreshIdleCapacity()
         startStorageMonitor()
         // Never restart the capture/audio graph while a recording tail or
         // Photos transaction still owns the previous session.
@@ -1822,7 +1824,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             selectedAudioSource = .none
             isMicUnavailable = true
             refreshStatusLine()
-            updateStorageEstimate()
+            refreshIdleCapacity()
             return
         }
 
@@ -1835,7 +1837,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             applyAudioSource()
         }
         refreshStatusLine()
-        updateStorageEstimate()
+        refreshIdleCapacity()
     }
 
     func chooseAudioSource(_ source: AudioSourceOption) {
@@ -1879,7 +1881,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
                 }
                 self.audioSources = self.captureController.availableAudioSources()
                 self.refreshStatusLine()
-                self.updateStorageEstimate()
+                self.refreshIdleCapacity()
                 self.schedulePreferenceSave()
                 // AVAudioSession can settle after completion. Recheck once; the bounded
                 // attempt count prevents notification-driven detach/rebind loops.
@@ -2850,7 +2852,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         if !wasControlsLockedBeforeRecording { unlockControls() }
         restoreAutoModesAfterRecording()
         refreshAudioSources()
-        updateStorageEstimate()
+        refreshIdleCapacity()
         schedulePreferenceSave()
         if (pendingMediaResetResume || pendingSessionResume), UIApplication.shared.applicationState == .active {
             handleAppActive()
@@ -3375,7 +3377,30 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         return "\(asbd.mChannelsPerFrame) ch · \(String(format: "%.1f", asbd.mSampleRate / 1000)) kHz · \(asbd.mBitsPerChannel)-bit\(kind)"
     }
 
+    private func cancelIdleCapacity() {
+        idleCapacityTask?.cancel()
+        idleCapacityTask = nil
+    }
+
+    // Multiple preference setters can fire during a single launch or lens change.
+    // Read disk capacity once off the UI thread and use the latest settings on return.
+    private func refreshIdleCapacity() {
+        guard isAppActive, !isRecording, idleCapacityTask == nil else { return }
+        idleCapacityTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let bytes = await Task.detached(priority: .utility) {
+                StorageEstimator.availableDiskSpaceBytes()
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.idleCapacityTask = nil
+            guard self.isAppActive, !self.isRecording else { return }
+            self.updateStorageEstimate(available: bytes)
+        }
+    }
+
+    // Recording preflight must always use a current reading.
     func updateStorageEstimate() {
+        cancelIdleCapacity()
         updateStorageEstimate(available: StorageEstimator.availableDiskSpaceBytes())
     }
 
@@ -3413,7 +3438,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         storageRefreshTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isAppActive, !self.isRecording else { return }
-                self.updateStorageEstimate()
+                self.refreshIdleCapacity()
             }
         }
         storageRefreshTimer?.tolerance = 0.5
