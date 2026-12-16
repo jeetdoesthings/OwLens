@@ -71,3 +71,9 @@ The original eleven-phase roadmap used different numbering. These checkpoints su
 - **10:17 IST** — Ended the AF experiment. Controlled AF reacquisition showed large exposure gaps. Test files removed. Reverted all AF changes for release, preserving focus lock and the Phase 6 recording policy.
 - **10:17 IST** — Signed 2.3.2 (70) restored on the iPhone. Validated unsigned release archive, app and widget versions, executables and SHA-256. Publish the matching source, unsigned IPA and checksum.
 - **10:18 IST** — Published [v2.3.2](https://github.com/jeetdoesthings/OwLens/releases/tag/v2.3.2) from 4df6b6f on main. Confirmed latest release, downloaded both assets and verified byte equality. IPA SHA-256 is a6d5dec5438b620a7e7d560d188c31d7a419538cca335de765bc618150587ad9.
+
+## Continuous autofocus research — December 16
+
+- Re-read the Build 70 source and prior failed AF trials. Keep the published focus lock and two-slot paced recording path unchanged. Phone unavailable by request; no hardware tests or install attempted.
+- [AUTOFOCUS_RESEARCH.md](AUTOFOCUS_RESEARCH.md) records public SDK/documentation findings, code audit, competing hypotheses, safe native AF-C variants, bounded readiness wake design, locked actuator-motion discriminator, conditional software optical focus design and acceptance matrix. The 80.125 ms AF median is close to the ideal two-slot 83.333 ms mean-occupancy budget; neither that median nor readiness count proves the cause. No new performance measurement.
+- Next research step: develop isolated trace/state-machine prototype if proceeding with implementation, then reproduce locked versus pre-acquired native AF-C and independently test lens motion with AF engine locked. Do not raise sensor slot cap, bypass all readiness gates or change image quality. Need physical measurements to establish autofocus plus genuine 24 fps. No release change or publication.
