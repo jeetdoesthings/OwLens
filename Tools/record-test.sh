@@ -31,7 +31,7 @@ if pathlib.Path(sys.argv[2]).exists() and json.load(open(sys.argv[2]))['file']==
     sys.exit("Stale performance report")
 if r.get("error") or not r.get("media"):
     sys.exit("Recording failed: " + (r.get("error") or "missing media report"))
-for group,keys in [('capture','lens copyMethods unlockedRequests sensorSlotP95Ms copyP50Ms photoErrors finishErrors peakSensorRequests'),('processing','packingMethods gpuExecutionP50Ms processingWallP95Ms'),('writer','uniqueFPS heldFrames audioDrops writerDrops'),('media','audioEndMinusVideoMs videoBitDepth'),('energy','startThermalState endThermalState')]:
+for group,keys in [('capture','lens copyMethods unlockedRequests sensorSlotP95Ms copyP50Ms leadInFailures photoErrors finishErrors peakSensorRequests'),('processing','packingMethods gpuExecutionP50Ms processingWallP95Ms'),('writer','uniqueFPS heldFrames audioDrops writerDrops'),('media','audioEndMinusVideoMs videoBitDepth'),('energy','startThermalState endThermalState')]:
     print(group,*(k+'='+str(r[group].get(k)) for k in keys.split()))
 args = set(sys.argv[3:])
 expected_lens = ('UltraWide' if '-OwLensTestUltrawide' in args else
@@ -48,9 +48,9 @@ expected_size = (1920, 1080) if '-OwLensTestHD' in args else (2016, 1512)
 curve = 'AppleLog2' if '-OwLensTestAppleLog' in args else 'SLog3'
 if ((media['videoWidth'], media['videoHeight']) != expected_size or curve not in r['file']
         or media['videoCodec'] != 'hvc1' or media['videoBitDepth'] != 10
-        or media['videoDurationSeconds'] < (59 if '-OwLensSustainedTest' in args else 19)):
+        or media['videoDurationSeconds'] < (60 if '-OwLensSustainedTest' in args else 19)):
     sys.exit("Mismatched or incomplete test clip")
-for group, keys in [('capture', 'photoErrors finishErrors copyFailures'),
+for group, keys in [('capture', 'leadInFailures photoErrors finishErrors copyFailures'),
                     ('processing', 'gpuFailures writerQueueDrops audioQueueOverflows'),
                     ('writer', 'audioDrops writerDrops slotCollisionDrops')]:
     if any(int(r[group][k]) for k in keys.split()):
@@ -67,6 +67,10 @@ if expected_lens in ('WideAngle', 'Telephoto'):
     if media.get('avBoundaryWarning'):
         sys.exit("Audio/video boundary mismatch")
 PY
+        if grep -E 'RAW request [0-9]+ failed|didFinishCaptureFor error|Missing pixel buffer or unexpected processed photo' "$out.log"; then
+            echo "RAW error during preview, startup or recording" >&2
+            exit 4
+        fi
         exit 0
     fi
     kill -0 "$console" 2>/dev/null || { tail "$out.log"; exit 1; }

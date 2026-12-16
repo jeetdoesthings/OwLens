@@ -315,7 +315,7 @@ struct RootView: View {
             print("[LiveCopyTest] ABORT wrong lens or unsettled graph"); return
         }
         let guarded = sustained || args.contains("-OwLensGuardedTest")
-        let seconds = sustained ? 60 : (guarded ? 20 : 10)
+        let seconds = sustained ? 61 : (guarded ? 20 : 10)
         viewModel.updateStorageEstimate()
         guard viewModel.remainingRecordSeconds >= seconds + 2 else {
             print("[LiveCopyTest] ABORT insufficient space for full test"); return
@@ -323,7 +323,7 @@ struct RootView: View {
         if guarded && ProcessInfo.processInfo.thermalState.rawValue > ProcessInfo.ThermalState.fair.rawValue {
             print("[LiveCopyTest] ABORT thermal=\(ProcessInfo.processInfo.thermalState.rawValue)"); return
         }
-        viewModel.startRecording()
+        await viewModel.startRecording()
         guard viewModel.isRecording else {
             let session = viewModel.captureController.session
             print("[LiveCopyTest] ABORT start failed running=\(session.isRunning) interrupted=\(session.isInterrupted) active=\(viewModel.isAppActive) error=\(viewModel.errorMessage ?? "none")")

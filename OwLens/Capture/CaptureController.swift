@@ -106,6 +106,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         var gains: AVCaptureDevice.WhiteBalanceGains
         let submittedHostTime: CFTimeInterval
         let readinessAtSubmission: Int?
+        let leadInSession: UInt64?
     }
     private var shotStates: [Int64: ShotState] = [:]
     private var isConfigured = false
@@ -149,6 +150,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private var recordingRecoveredTicks = 0
     private var recordingRawFrames = 0
     private var recordingPhotoCallbacks = 0
+    private var recordingLeadInFailures = Set<Int64>()
     private var recordingPhotoErrors = 0
     private var recordingCopyFailures = 0
     private var firstRequestHostTime: Double?
@@ -1866,8 +1868,25 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     // Pause preview submissions during writer setup. Existing sensor requests
     // finish normally. No recording or audio timestamps are retimed.
     private var drainingPreview = false
-    private static let previewFlushCount = 3
+    // Telephoto can switch from buffered to live exposures six requests
+    // into startup, even with regular submission times. Start the writer
+    // on the live side of that transition.
+    static func previewFlushCount(telephoto: Bool) -> Int { telephoto ? 6 : 3 }
     private var previewLeadIn = 0
+
+    // Processing can release the ISP slot before didFinishCaptureFor. Wait
+    // for the last standby request to finish and bound the warm-up overlap.
+    static func canSubmitLeadIn(remaining: Int, unfinished: Int, telephoto: Bool) -> Bool {
+        if remaining == 0 { return true }
+        if remaining == previewFlushCount(telephoto: telephoto) { return unfinished == 0 }
+        // Telephoto final callbacks can lag sensor release by a full tick.
+        // Use the same sensor and ISP limits as recording once standby drains.
+        return telephoto || unfinished < 2
+    }
+
+    var hasUnfinishedShots: Bool {
+        captureLock.withLock { !shotStates.isEmpty }
+    }
 
     var hasPendingRAWDelivery: Bool {
         captureLock.withLock { !activeCaptureIDs.isEmpty }
@@ -1910,6 +1929,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 recordingRecoveredTicks = 0
                 recordingRawFrames = 0
                 recordingPhotoCallbacks = 0
+                recordingLeadInFailures.removeAll(keepingCapacity: true)
                 recordingPhotoErrors = 0
                 recordingCopyFailures = 0
                 firstRequestHostTime = nil
@@ -1950,7 +1970,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             if recording, let camera = device,
                Self.supportsReadinessPacing(hardware: hardwareModel, lens: camera.deviceType) {
                 // Flush the buffered exposures from before the writer started.
-                previewLeadIn = Self.previewFlushCount
+                previewLeadIn = Self.previewFlushCount(telephoto: camera.deviceType == .builtInTelephotoCamera)
             }
             if recording { onStarted?(captureLock.withLock { currentRecordingSessionID }) }
         }
@@ -1970,6 +1990,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 "rawWidth": String(recordingRawWidth), "rawHeight": String(recordingRawHeight),
                 "requested": String(recordingCaptureRequests), "requestFPS": String(requestFPS),
                 "photoCallbacks": String(recordingPhotoCallbacks), "sensorFPS": String(sensorFPS),
+                "leadInFailures": String(recordingLeadInFailures.count),
                 "photoErrors": String(recordingPhotoErrors), "copyFailures": String(recordingCopyFailures),
                 "rawDelivered": String(recordingRawFrames),
                 "sensorBusyTicks": String(recordingSensorBusyTicks), "ispBusyTicks": String(recordingISPBusyTicks),
@@ -2060,11 +2081,12 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 
     /// Keep the request away from the boundary between adjacent sensor frames.
     /// Use phase modulo one period because RAW callbacks can arrive several frames late.
-    static func phaseCorrection(now: Double, exposure: Double?, interval: Double) -> Double {
+    static func phaseCorrection(now: Double, exposure: Double?, interval: Double,
+                                telephoto: Bool = false) -> Double {
         guard let exposure, interval.isFinite, interval > 0, now.isFinite, exposure.isFinite,
               now >= exposure, now - exposure < 6 * interval else { return 0 }
         let phase = (now - exposure).truncatingRemainder(dividingBy: interval)
-        let offset = (interval * 0.48 - phase).remainder(dividingBy: interval)
+        let offset = (interval * (telephoto ? 0.20 : 0.48) - phase).remainder(dividingBy: interval)
         guard abs(offset) > 0.001 else { return 0 }
         return min(0.002, max(-0.002, offset))
     }
@@ -2087,10 +2109,12 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             latestWideExposure = nil
         }
         let trackPhase = Self.supportsReadinessPacing(hardware: hardwareModel, lens: camera.deviceType)
+        let telephoto = camera.deviceType == .builtInTelephotoCamera
         nextUltraWideCaptureAt = .now()
         ultraWidePhaseDeadline = nextUltraWideCaptureAt
         wideTickStartedAt = 0
-        lastWideSubmissionAt = 0
+        // Timer replacement (e.g. audio route setup) must not reset pacing.
+        if !trackPhase { lastWideSubmissionAt = 0 }
         let timer = DispatchSource.makeTimerSource(queue: captureQueue)
         if slotDriven {
             timer.schedule(deadline: nextUltraWideCaptureAt, leeway: .nanoseconds(500_000))
@@ -2112,7 +2136,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                 if self.drainingPreview { return }
                 let exposure = self.captureLock.withLock { self.latestWideExposure }
                 let correction = Self.phaseCorrection(now: CACurrentMediaTime(), exposure: exposure,
-                                                      interval: self.minFrameInterval)
+                                                      interval: self.minFrameInterval, telephoto: telephoto)
                 if correction != 0 {
                     self.captureTimer?.schedule(deadline: .now() + (self.minFrameInterval + correction),
                                                 repeating: self.minFrameInterval, leeway: .microseconds(250))
@@ -2173,7 +2197,10 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             // Avoid acquiring and copying RAW buffers the hot preview would discard.
             return
         }
-        if previewLeadIn == Self.previewFlushCount && captureLock.withLock({ !activeCaptureIDs.isEmpty }) {
+        if previewLeadIn > 0 && !captureLock.withLock({
+            Self.canSubmitLeadIn(remaining: previewLeadIn, unfinished: shotStates.count,
+                                 telephoto: lensType == .builtInTelephotoCamera)
+        }) {
             return
         }
         if let retryID = wideRetrySessionID {
@@ -2191,7 +2218,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
         // its existing policy. Use readiness gating for wide and telephoto recording.
         let readiness = (slotDriven || measureWide) ? Int(photoOutput.captureReadiness.rawValue) : nil
         let ready = readiness == Int(AVCapturePhotoOutput.CaptureReadiness.ready.rawValue)
-        let tooSoon = gateWide && lastWideSubmissionAt > 0 &&
+        let tooSoon = measureWide && lastWideSubmissionAt > 0 &&
             now < lastWideSubmissionAt + period * 3 / 4
         let (canCapture, sensorLimit, awaitingRelease) = captureLock.withLock {
             pendingWideWake = nil
@@ -2237,7 +2264,8 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
                              exposureDuration: exposure,
                              gains: gains,
                              submittedHostTime: submittedHostTime,
-                             readinessAtSubmission: readiness)
+                             readinessAtSubmission: readiness,
+                             leadInSession: previewLeadIn > 0 ? wideRecordingID : nil)
         // A queued retry must never be converted into a request for a newer
         // recording or for standby after the user stops.
         let accepted = captureLock.withLock {
@@ -2569,6 +2597,9 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         if let error {
             captureLock.withLock {
+                if shotStates[resolvedSettings.uniqueID]?.leadInSession == recordingSessionCounter {
+                    recordingLeadInFailures.insert(resolvedSettings.uniqueID)
+                }
                 if captureSessionIDs[resolvedSettings.uniqueID] == recordingSessionCounter {
                     recordingFinishErrors += 1
                     let nsError = error as NSError
@@ -2617,6 +2648,7 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
 
         if let error {
             captureLock.withLock {
+                if shot.leadInSession == recordingSessionCounter { recordingLeadInFailures.insert(requestID) }
                 if captureSessionIDs[requestID] == recordingSessionCounter {
                     recordingPhotoErrors += 1
                     let nsError = error as NSError
@@ -2629,12 +2661,16 @@ extension CaptureController: AVCapturePhotoCaptureDelegate {
             }
             let failure = error as NSError
             let underlying = (failure.userInfo[NSUnderlyingErrorKey] as? NSError).map { " (\($0.domain) \($0.code))" } ?? ""
-            print("[CaptureController] RAW request \(requestID) failed: \(failure.domain) \(failure.code)\(underlying)")
+            let stage = captureLock.withLock {
+                shot.leadInSession != nil ? "lead-in" : (captureSessionIDs[requestID] == nil ? "preview" : "recording")
+            }
+            print("[CaptureController] RAW request \(requestID) failed stage=\(stage): \(failure.domain) \(failure.code)\(underlying)")
             return
         }
 
         guard photo.isRawPhoto, let systemBuffer = photo.pixelBuffer else {
             captureLock.withLock {
+                if shot.leadInSession == recordingSessionCounter { recordingLeadInFailures.insert(requestID) }
                 if captureSessionIDs[requestID] == recordingSessionCounter { recordingPhotoErrors += 1 }
             }
             print("[CaptureController] Missing pixel buffer or unexpected processed photo")

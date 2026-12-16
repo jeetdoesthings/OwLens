@@ -155,6 +155,20 @@ final class OwLensRegressionTests: XCTestCase {
         XCTAssertNotEqual(original, CameraPreviewView.DrawSignature(frameRevision: 1, settings: changed, drawableSize: size, interfaceFlipped: false))
     }
 
+    func testLeadInWaitsForFinalCallbackWithoutSerializingRecording() {
+        for telephoto in [false, true] {
+            let initial = CaptureController.previewFlushCount(telephoto: telephoto)
+            XCTAssertEqual(initial, telephoto ? 6 : 3)
+            XCTAssertFalse(CaptureController.canSubmitLeadIn(remaining: initial, unfinished: 1, telephoto: telephoto))
+            XCTAssertTrue(CaptureController.canSubmitLeadIn(remaining: initial, unfinished: 0, telephoto: telephoto))
+            for remaining in 1..<initial {
+                XCTAssertTrue(CaptureController.canSubmitLeadIn(remaining: remaining, unfinished: 1, telephoto: telephoto))
+                XCTAssertEqual(CaptureController.canSubmitLeadIn(remaining: remaining, unfinished: 2, telephoto: telephoto), telephoto)
+            }
+            XCTAssertTrue(CaptureController.canSubmitLeadIn(remaining: 0, unfinished: 2, telephoto: telephoto))
+        }
+    }
+
     func testWideRecordingRequestOverlapIsBoundedAndDeviceSpecific() {
         for lens in [AVCaptureDevice.DeviceType.builtInWideAngleCamera, .builtInTelephotoCamera] {
             XCTAssertEqual(CaptureController.sensorRequestLimit(hardware: "iPhone13,3", lens: lens, recording: true, baseline: 3), 2)
@@ -199,15 +213,21 @@ final class OwLensRegressionTests: XCTestCase {
     func testWidePhaseTracksSensorClock() {
         let period = 1.0 / 24
         // Exercise every starting millisecond against the measured sensor drift.
+        for telephoto in [false, true] {
+            checkPhaseTracking(period: period, telephoto: telephoto)
+        }
+    }
+
+    private func checkPhaseTracking(period: Double, telephoto: Bool) {
         for offset in 0...41 {
             var age = period + Double(offset) / 1000
             for _ in 0..<1440 {
-                let adjustment = CaptureController.phaseCorrection(now: age, exposure: 0, interval: period)
+                let adjustment = CaptureController.phaseCorrection(now: age, exposure: 0, interval: period, telephoto: telephoto)
                 XCTAssertTrue(abs(adjustment) <= 0.002)
                 age += period + adjustment - 0.041660
             }
             let phase = age.truncatingRemainder(dividingBy: period)
-            XCTAssertTrue(abs(phase - 0.48 * period) < 0.0011)
+            XCTAssertTrue(abs(phase - (telephoto ? 0.20 : 0.48) * period) < 0.0011)
         }
     }
 

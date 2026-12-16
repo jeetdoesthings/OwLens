@@ -2393,10 +2393,37 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             return
         }
         Haptics.selection()
-        startRecording()
+        Task { @MainActor in await startRecording() }
     }
 
-    func startRecording() {
+    private var preparingCapture = false
+
+    @MainActor
+    func startRecording() async {
+        guard !preparingCapture, !isRecording, !isSaving, isAppActive, isCameraReady,
+              !isSwitchingLens, !isSwitchingMic else { return }
+        preparingCapture = true
+        defer { preparingCapture = false }
+
+        // Finish preview callbacks before changing focus, WB or audio routing.
+        // Keep the main thread free for AVFoundation delegate callbacks.
+        let paced = usesPacedCapture
+        if paced { captureController.setPreviewDraining(true) }
+        defer {
+            if paced && !isRecording { captureController.setPreviewDraining(false) }
+        }
+        if paced {
+            let deadline = CACurrentMediaTime() + 0.25
+            while captureController.hasUnfinishedShots && CACurrentMediaTime() < deadline {
+                do { try await Task.sleep(for: .milliseconds(4)) }
+                catch { return }
+            }
+        }
+        guard !Task.isCancelled else { return }
+        beginRecording()
+    }
+
+    private func beginRecording() {
         guard !isDeviceUnsupportedForLog else {
             errorMessage = "Recording disabled — device has no Bayer RAW."
             return
@@ -2443,7 +2470,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         }
 
         let paceStartup = usesPacedCapture
-        if paceStartup { captureController.setPreviewDraining(true) }
         wasControlsLockedBeforeRecording = controlsLocked
         wasAutoWBBeforeRecording = isAutoWhiteBalanceEnabled
         wasAutoFocusBeforeRecording = isAutoFocus
@@ -2594,7 +2620,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             let capsLine = capabilities?.diagnosticSummary ?? ""
             print("[CameraViewModel] Recording start \(selectedFormat.width)x\(selectedFormat.height) CFR \(selectedFPS.label) \(writerCodec.displayName) orientation=\(recordOrientation.rawValue)\n\(capsLine)")
         } catch {
-            if paceStartup { captureController.setPreviewDraining(false) }
             errorMessage = "Record failed: \(error.localizedDescription)"
             print("[CameraViewModel] Failed to start recording: \(error)")
             if !wasControlsLockedBeforeRecording { unlockControls() }

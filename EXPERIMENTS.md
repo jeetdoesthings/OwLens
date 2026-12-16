@@ -186,3 +186,64 @@ Published v2.3.1 (69) from 83b4dfd before starting this pass. The downloaded uns
 Two live checks saw the app resign active before a recording began. The logs showed a 24 fps sensor lock followed by capture shutdown. Neither attempt produced a clip. The signed Release was installed and queried as 2.3.2 (70). The unsigned candidate SHA-256 is 8c2824dfdb2938f635e64e9c714cfb853947aa643076547a24fc6beed9e4f355.
 
 Keep the candidate separate from the public release until foreground recording, repeated stops and lens switches, thermal endurance and real-world export checks are complete. Check original file timestamps and CAMM packets with Tools/inspect-recording.swift and Tools/inspect-camm.py. Compare battery usage unplugged under matched brightness, temperature, scene, duration and lens. Earlier build 69 results remain specific to that build.
+
+### December 16 · Build 70 device spot checks
+
+The iPhone 12 Pro held a locked 24 Hz sensor cadence in short DEBUG trials with default processing, S-Log3, open gate 2016×1512 and a 100 Mbps target. The storage guard prevented the 20-second runs. Only the benchmark duration was shortened for the telephoto retry. Both original files had 10-bit HEVC, zero audio start offset, uniform 1/24 s video timestamps and readable CAMM packets.
+
+| Lens | Unique frames | Seconds | Mbps | Audio end minus video (ms) | Held frames |
+|---|---:|---:|---:|---:|---:|
+| 1× | 240 | 10.000 | 100.52 | −10.438 | 0 |
+| 2× | 118 | 4.917 | 100.39 | −0.021 | 0 |
+
+The wide console logged one RAW request failure (−11800 / −12686). The scoped recording counters reported 240 of 240 requests delivered and zero photo errors. Investigate transition requests separately before claiming error-free capture. These runs do not establish endurance, perceptual synchronization or sustained throughput. The signed Release was restored after testing.
+
+### Phase 6 · RAW startup and lens timing on iPhone13,3
+
+Wait for final standby callbacks before the first lead-in request. Cap overlapping warm-up requests at two, carry request spacing across timer replacement, and track failed lead-in IDs separately. Tools/record-test.sh now also fails on untagged RAW errors from the console. The earlier failure could have been in preview or warm-up. Its exact origin cannot be reconstructed from the original log.
+
+The telephoto lens had 364 busy ticks and 716 retries in one run. Targeting 70% into a sensor period after repeated late callbacks still lost one exposure. Targeting 20% from preview reduced retries to four and busy ticks to two in the next test. Keep wide at 48%. The 0.5× policy, 24 Hz sensor lock, 180° exposure, full-resolution Bayer input, processing and encoder settings are unchanged. These sequential measurements have different thermal histories.
+
+| Timing trial | Video seconds | Fresh / held | Sensor release p95 (ms) | Mbps |
+|---|---:|---:|---:|---:|
+| 2× original phase, startup changes | 22.17 | 530 / 2 | 86.125 | 100.45 |
+| 2× late adjustment | 20.04 | 480 / 1 | 84.375 | 100.06 |
+| 2× fixed 20% | 20.08 | 482 / 0 | 72.750 | 100.08 |
+| 1× unchanged 48% | 20.17 | 484 / 0 | 44.750 | 100.38 |
+
+The final two original movies were 2016×1512 HEVC Main10, S-Log3. Both started audio at video start. Audio ended 0.021 ms early on telephoto and 21.021 ms early on wide. One separate interrupted telephoto trial stopped after 0.38 s when the app went inactive and AVFoundation reported a finish error. Exclude interrupted clips from cadence measurements. The available disk budget limits individual clips, so a continuous 60-second test remains open.
+
+#### Repeat checks and selection
+
+The repeat wide run produced 505 unique frames in 21.04 s with zero holds, errors or audio drops. Telephoto at 20% delivered all 508 submitted requests, but missed two exposure intervals and held two frames in 21.25 s (23.906 unique fps). Its sensor-release p95 was 74.25 ms with six retries. An isolated 32% timing experiment had 49 retries, p95 of 79.875 ms and two holds in 460 slots. Retain 20% for the lower observed retry rate. These measurements do not establish sustained 24 fps on telephoto. All completed foreground trials after the startup changes had zero reported RAW failures.
+
+Final on-device suite passed 50 tests, failed zero and skipped the unavailable Build 60 reference. The signed release configuration passed signature validation and was installed on the test device. All new test movies and their gyro sidecars were removed after inspection. The temporary benchmark harness was excluded from Release.
+
+### Phase 6 sustained runs on iPhone13,3, December 16
+
+Locked 24 fps before recording. Open Gate 2016×1512, S-Log3, 100 Mbps HEVC Main10. Inspected original MOV tracks and gyro data. Counts below use distinct delivered exposures and writer holds. The nominal MOV frame rate alone cannot establish capture cadence.
+
+| Trial | Video seconds | Fresh / held | Result |
+|---|---:|---:|---|
+| Wide baseline | 60.458 | 1451 / 0 | 100.296 Mbps, audio starts aligned and ends one 48 kHz sample early |
+| Telephoto baseline | 60.583 | 1453 / 1 | One exposure gap, 100.401 Mbps |
+| Telephoto with request tracing | 56.417 | 1354 / 0 | Thermal stop. One preview request failed during startup |
+| Telephoto waiting for final preview callbacks | 60.542 | 1452 / 1 | No RAW failures. Exposure interval doubled at index 3 |
+| Telephoto with seven warm-up requests | 25.083 | 601 / 1 | Thermal stop. Exposure interval doubled at index 2 |
+
+In the two traced gaps, requests were about 41 ms apart, but timestamps changed from about 52 ms behind submission to about 10 ms behind. The camera skipped one exposure at the transition. Longer warm-up increases tap-to-first-frame delay. The sustained test now reserves a second of extra runtime and requires at least 60 seconds of media. Keep thermal and space guards enabled.
+
+#### Phase 6 revised startup
+
+A 12-request telephoto warm-up trial was interrupted by loss of foreground at 4.875 s. It also exposed an 83 ms warm-up request interval while waiting for the final callback of an already released sensor slot. Retain the full standby drain before the first request, allow subsequent telephoto requests to use the normal recording limits, and use six warm-up requests. This reserves about 250 ms before the first tagged telephoto request, plus setup and preview drain time. The wide path retains three requests with bounded overlap. A cooler was attached during this sequence. Results apply to these test conditions.
+
+| Lens | Seconds | Distinct frames | Holds | Sensor release p95 ms | Processing p95 ms | Mbps | Gyro packets | Thermal start and end |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 2× | 61.500 | 1476 | 0 | 73.125 | 34.750 | 100.016 | 6163 | fair → fair |
+| 1× | 61.792 | 1483 | 0 | 44.625 | 35.625 | 100.226 | 6192 | nominal → nominal |
+| 2× repeat | 61.417 | 1472 | 2 | 73.500 | 35.875 | 100.087 | 6155 | nominal → nominal |
+| 2× three slots, rejected | 61.583 | 1473 | 5 | 74.375 | 35.125 | 100.094 | 6171 | nominal → nominal |
+
+The two-slot repeat hit two expired retries and eight readiness deferrals with a 150.94 ms maximum release latency. A third slot removed sensor-busy ticks but increased readiness deferrals to 19 and expired retries to four. Every submitted request reached the writer in both trials. A held slot still fails the test.
+
+The strict dispatch timer variant delivered 1482/1484 frames in 61.833 seconds. It saw 12 readiness deferrals, two expired ticks and no writer or audio drops. Keep the regular timer. Further work should isolate extended sensor release times and photo output readiness under identical conditions.

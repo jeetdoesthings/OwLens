@@ -35,6 +35,8 @@ Carthage/Build/
 # User-specific ignores
 *.md
 !README.md
+!/PROGRESS.md
+!/AGENTS.md
 !docs/**/*.md
 .DS_Store
 .agents/
