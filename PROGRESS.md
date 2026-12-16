@@ -70,4 +70,4 @@ The original eleven-phase roadmap used different numbering. These checkpoints su
 - Locked 1× control passed 492/492 in 20.5 s. Preview stall of 255 ms at startup, median GPU time 25.875 ms. Verified and removed movie. Testing earlier AF-C requests.
 - **10:17 IST** — Ended the AF experiment. Controlled AF reacquisition showed large exposure gaps. Test files removed. Reverted all AF changes for release, preserving focus lock and the Phase 6 recording policy.
 - **10:17 IST** — Signed 2.3.2 (70) restored on the iPhone. Validated unsigned release archive, app and widget versions, executables and SHA-256. Publish the matching source, unsigned IPA and checksum.
-- **10:18 IST** — Published [v2.3.2](https://github.com/jeetdoesthings/OwLens/releases/tag/v2.3.2) from 4df6b6f on main. Confirmed latest release, downloaded both assets and verified byte equality. IPA SHA-256 is .
+- **10:18 IST** — Published [v2.3.2](https://github.com/jeetdoesthings/OwLens/releases/tag/v2.3.2) from 4df6b6f on main. Confirmed latest release, downloaded both assets and verified byte equality. IPA SHA-256 is a6d5dec5438b620a7e7d560d188c31d7a419538cca335de765bc618150587ad9.
