@@ -170,3 +170,4 @@ The original eleven-phase roadmap used different numbering. These checkpoints su
 - Installed the signed cycling chroma build on the paired iPhone 12 Pro and verified the app listing. No recording or visual test during installation.
 - Prepared 2.4.0 (71). Replaced audio array shifts with fixed-capacity queues, reused timing storage, removed redundant Log metadata writes and unused AWB flag. Validating before publication.
 - Build 71 unsigned clean Release passed package validation. Eleven standalone tests, offline Metal and queue benchmark completed. See EXPERIMENTS.md. Release SHA-256 5e7af1b238175fbd2fd0d275d9fc5cbca2a42dca6c1655843e1685b919ca371e.
+- Published v2.4.0 (71) at 4830634 on GitHub. Verified main and tag at release time and compared the public IPA download byte for byte with the local package. Remaining checks are sustained 4K HEVC 422 cadence and A/V sync.
