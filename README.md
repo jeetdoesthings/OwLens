@@ -4,6 +4,16 @@
 
 🦉 **OwLens** is a native iOS cinema camera that captures Bayer RAW still frames and processes them on the GPU into grading-friendly 10-bit Log video, with manual camera controls.
 
+## What's new in v2.4.0
+
+- Choose a resolution directly, including 4032 × 3024 Open Gate on supported devices and lenses.
+- Tap Chroma beside Codec and Bitrate to switch between 10-bit HEVC 4:2:0 and 4:2:2 on iOS 17.4 or later. Hardware support varies. Select 4:2:0 if the encoder is unavailable.
+- Adjust manual focus during recording, set A/B focus marks and use the updated focus peaking display.
+- Preserve exact Auto WB gains when locking and show Apple Log 2 in the viewfinder.
+- Reduce audio buffering overhead and avoid redundant color metadata updates.
+
+The release passed 11 focused tests and offline Metal comparisons. Sustained 4K 4:2:2 frame delivery and audio sync still need verification on both 1× and 2×. Hardware, temperature and focus changes can affect frame delivery.
+
 ## What's new in v2.3.2
 
 - Improved RAW recording startup on iPhone 12 Pro. OwLens lets pending preview captures finish before changing camera settings and uses separate warm-up timing for 1× and 2×.
@@ -28,7 +38,7 @@ Four short iPhone 12 Pro trials at 2016×1512 delivered 24 distinct fps in S-Log
 - Recording RAW binning and defect correction retain the nominal lens-specific recipe across thermal states. Thermal pressure instead reduces viewfinder and monitoring work; critical temperature still stops and finalizes recording safely. Capture cadence, encoder configuration and motion metadata are unchanged.
 - Reduce redundant clock polling, hidden audio-meter work, level sensor activity outside the active camera, and unnecessary scope and HUD updates. Power savings and sustained recording throughput require physical-device measurement.
 - Efficient cropped/zoomed GPU processing: conservative demosaic and defect-correction regions preserve absolute Bayer coordinates, reflected sampling halos, original RAW clipping, and full-frame fallback. Reuse exact-dimension Bayer blit descriptors and retain the A14-benchmarked 16×16 threadgroup. No changes to the selected recording recipe.
-- Ordinary standby preview now uses a 960-pixel longest edge (960 × 720 Open Gate or 960 × 540 Full HD), **64% fewer output pixels** than the previous 1600-pixel preview. Zebras and focus peaking retain the 1920-pixel precision preview. Recording reuses the full-resolution LOG texture rather than creating a second preview pass.
+- Ordinary standby preview now uses a 960-pixel longest edge (960 × 720 Open Gate or 960 × 540 Full HD), **64% fewer output pixels** than the previous 1600-pixel preview. Zebras and focus peaking retain the 1920-pixel precision preview. Native 4K OG produces a 2016 × 1512 monitor texture alongside full-size 10-bit encoder planes.
 - A compact sun button above Record manually caps display brightness at 15%, never increases an already lower brightness, and restores the previous setting when toggled off or leaving the camera unless externally changed. Grey/white zebra icon; read-only battery indicator. No separate battery saver profiles or idle sleep.
 - **Measured GPU efficiency (iPhone 12 Pro/A14, synthetic Bayer fixtures, nominal thermal state):** cropped/zoomed processing reduced GPU command-buffer time by 12.0–45.8% versus full-frame processing, and 3.6–18.5% versus the crop-only implementation in the three tested configurations. All 75 packed-pixel and RGBA16Float comparisons, including clipping alpha, matched the independent frozen Build 60 Metal library exactly. These percentages describe GPU execution time, not measured battery drain.
 - **Battery impact:** actual whole-device power savings and endurance have not yet been measured. For illustration, if resolution-dependent preview work accounts for 25% of standby power and scales linearly with output pixel count, the 64% pixel reduction would yield 16% lower total standby power (about 19% longer runtime), not a measured result or a recording-mode estimate. Local recording reports capture coarse battery, charging, brightness and thermal observations; sustained testing is still required.
@@ -66,7 +76,7 @@ Four short iPhone 12 Pro trials at 2016×1512 delivered 24 distinct fps in S-Log
 ## Capture and processing
 
 - Bayer RAW acquisition through AVFoundation, with Metal demosaicing, factory DNG lens-shading correction when available, white balance, color matrices and Log transfer functions.
-- 10-bit HEVC 4:2:0 output; ProRes 422 / 422 HQ where hardware and recording format support it.
+- 10-bit HEVC 4:2:0 or 4:2:2 output, plus ProRes 422 / 422 HQ where hardware and recording format support it.
 - 24 fps constant-frame-rate output, anchored to capture timestamps. Missing real frames are held to maintain timing; actual unique-frame rate depends on the lens, device and thermal conditions.
 - Apple Log 2 and S-Log3 transfer functions, with a Rec.709 monitoring transform that does not alter the recorded Log image.
 - Manual ISO and shutter angle, focus and white balance controls, exposure presets, zebras, focus peaking, grids, horizon level, histogram and waveform.
@@ -79,8 +89,13 @@ Four short iPhone 12 Pro trials at 2016×1512 delivered 24 distinct fps in S-Log
 | :--- | :---: | :---: | :---: |
 | Open Gate | 2016 × 1512 | 4:3 | 50–150 Mbps |
 | Full HD | 1920 × 1080 | 16:9 | 50–150 Mbps |
+| 2.7K OG | 2688 × 2016 | 4:3 | 50–150 Mbps |
+| 4K UHD | 3840 × 2160 | 16:9 | 50–150 Mbps |
+| 4K OG | 4032 × 3024 | 4:3 | 50–150 Mbps |
 
-The pipeline may use Bayer binning where the selected output resolution can be preserved. Open Gate uses HEVC; ProRes availability is device-dependent.
+Tap the resolution at the top of the viewfinder, then choose a size in the **4:3 Open Gate** or **16:9 Widescreen** row. The checkmark shows the current selection. OwLens checks the current lens’s Bayer frame dimensions and, for the three larger modes, hardware Main10 encoder preparation on iOS 17.4 or later. The iPhone 12 Pro ultrawide keeps the original two choices. A lens change can return to a smaller supported format. Resolution stays fixed throughout a take.
+
+The larger modes start at 150 Mbps when selected. Use 4K OG at 1× digital zoom for full 4032 × 3024 framing on supported sensors. Digital zoom crops the image. 4K UHD crops vertically for 16:9. Only Full HD offers ProRes on compatible hardware. Sustained performance depends on lens, device and temperature.
 
 ## Color Grading in DaVinci Resolve
 

@@ -27,9 +27,6 @@ struct RootView: View {
     @StateObject private var viewModel = CameraViewModel()
     @State private var permissionDenied = false
     @State private var showSilentModeWarning = false
-    @State private var tapFocusPoint: CGPoint? = nil
-    @State private var focusReticleWorkItem: DispatchWorkItem? = nil
-
     var body: some View {
         ZStack {
             // Hardware Volume Button & Camera Control Shutter Interception (active only after camera is ready)
@@ -57,7 +54,13 @@ struct RootView: View {
                             showClipping: $viewModel.showClipping,
                             showFocusPeaking: $viewModel.showFocusPeaking,
                             showDisplayLUT: viewModel.showDisplayLUT,
-                            overlayOnly: false
+                            overlayOnly: false,
+                            onFocusHold: viewModel.canPullFocus ? { location in
+                                guard videoRect.contains(location), videoRect.width > 0, videoRect.height > 0 else { return }
+                                viewModel.refocusOnce(CGPoint(
+                                    x: (location.x - videoRect.minX) / videoRect.width,
+                                    y: (location.y - videoRect.minY) / videoRect.height))
+                            } : nil
                         )
                         .allowsHitTesting(true)
                         .ignoresSafeArea()
@@ -71,6 +74,18 @@ struct RootView: View {
                         )
                         .ignoresSafeArea()
 
+                        .allowsHitTesting(false)
+
+                        if let point = viewModel.refocusPoint {
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(Color.yellow, lineWidth: 1.5)
+                                .frame(width: 46, height: 46)
+                                .shadow(radius: 2)
+                                .position(x: videoRect.minX + point.x * videoRect.width,
+                                          y: videoRect.minY + point.y * videoRect.height)
+                                .allowsHitTesting(false)
+                        }
+
                         // Red Recording Tally Frame
                         if viewModel.isRecording {
                             RoundedRectangle(cornerRadius: 3, style: .continuous)
@@ -81,22 +96,12 @@ struct RootView: View {
                                 .transition(.opacity)
                         }
 
-                        // Tap-to-Focus Reticle
-                        if let focusPt = tapFocusPoint {
-                            cinemaFocusReticle
-                                .position(focusPt)
-                                .transition(.opacity)
-                                .allowsHitTesting(false)
-                        }
                     }
                     .contentShape(Rectangle())
-                    .onTapGesture(count: 1, coordinateSpace: .local) { loc in
-                        if let panel = viewModel.activePanel {
-                            // DrawerLayer owns the transition. Avoid animating the whole HUD.
+                    .onTapGesture(coordinateSpace: .local) { location in
+                        if viewModel.activePanel != nil {
                             viewModel.activePanel = nil
-                            // In the AF drawer, the advertised tap-to-focus action works
-                            // immediately rather than requiring a second tap.
-                            guard panel == .focus, viewModel.isAutoFocus else { return }
+                            return
                         }
                         if viewModel.zoomMonitor.isSwitcherExpanded || viewModel.zoomMonitor.isWheelActive {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
@@ -104,29 +109,11 @@ struct RootView: View {
                             }
                             return
                         }
-                        guard videoRect.contains(loc), viewModel.canTapToFocus else { return }
-                        let nx = (loc.x - videoRect.minX) / videoRect.width
-                        let ny = (loc.y - videoRect.minY) / videoRect.height
-
-                        let interfaceOrientation = viewModel.viewfinderOrientation
-
-                        let clampedPoint = viewModel.sensorFocusPoint(
-                            normalized: CGPoint(x: nx, y: ny), orientation: interfaceOrientation)
-
-                        Haptics.impact(.medium)
-                        viewModel.setFocusPoint(clampedPoint, lock: true)
-
-                        tapFocusPoint = loc
-                        focusReticleWorkItem?.cancel()
-
-                        let work = DispatchWorkItem {
-                            withAnimation(.easeOut(duration: 0.25)) {
-                                tapFocusPoint = nil
-                            }
-                            focusReticleWorkItem = nil
-                        }
-                        focusReticleWorkItem = work
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: work)
+                        guard !viewModel.isRecording, viewModel.pullingTo == nil,
+                              videoRect.contains(location), videoRect.width > 0, videoRect.height > 0 else { return }
+                        viewModel.refocusOnce(CGPoint(
+                            x: (location.x - videoRect.minX) / videoRect.width,
+                            y: (location.y - videoRect.minY) / videoRect.height))
                     }
                     .simultaneousGesture(
                         MagnificationGesture()
@@ -242,9 +229,6 @@ struct RootView: View {
         }
         #endif
         .onDisappear {
-            focusReticleWorkItem?.cancel()
-            focusReticleWorkItem = nil
-            tapFocusPoint = nil
             viewModel.teardownCamera()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
@@ -308,6 +292,10 @@ struct RootView: View {
             print("[LiveCopyTest] ABORT inactive or unstable 24 fps lock")
             return
         }
+        if args.contains("-OwLensTestNative"), viewModel.selectedFormat != .gate4K {
+            print("[LiveCopyTest] ABORT native output unavailable")
+            return
+        }
         print("[LiveCopyTest] confirmed 24 fps lock")
         let sustained = args.contains("-OwLensSustainedTest")
         guard viewModel.captureController.activeDevice?.deviceType == requestedLens,
@@ -345,53 +333,6 @@ struct RootView: View {
         print("[LiveCopyTest] END method=\(method) saving=\(viewModel.isSaving)")
     }
     #endif
-
-    // MARK: - Focus Reticle View
-
-    private var cinemaFocusReticle: some View {
-        let reticleColor = Color.white
-        let bracketLen: CGFloat = 8
-        let size: CGFloat = 46
-
-        return ZStack {
-            // 4 Corner brackets with drop shadow
-            Path { path in
-                // Top-Left
-                path.move(to: CGPoint(x: 0, y: bracketLen))
-                path.addLine(to: CGPoint(x: 0, y: 0))
-                path.addLine(to: CGPoint(x: bracketLen, y: 0))
-
-                // Top-Right
-                path.move(to: CGPoint(x: size - bracketLen, y: 0))
-                path.addLine(to: CGPoint(x: size, y: 0))
-                path.addLine(to: CGPoint(x: size, y: bracketLen))
-
-                // Bottom-Left
-                path.move(to: CGPoint(x: 0, y: size - bracketLen))
-                path.addLine(to: CGPoint(x: 0, y: size))
-                path.addLine(to: CGPoint(x: bracketLen, y: size))
-
-                // Bottom-Right
-                path.move(to: CGPoint(x: size - bracketLen, y: size))
-                path.addLine(to: CGPoint(x: size, y: size))
-                path.addLine(to: CGPoint(x: size, y: size - bracketLen))
-            }
-            .stroke(reticleColor, lineWidth: 1.25)
-            .shadow(color: .black.opacity(0.8), radius: 1.5, x: 0, y: 0.5)
-            .frame(width: size, height: size)
-
-            // AF LOCK badge illuminated in White
-            Text("LOCK")
-                .font(.appMono(.bold, size: 7.5))
-                .foregroundColor(.black)
-                .padding(.horizontal, 4.5)
-                .padding(.vertical, 1.5)
-                .background(Color.white)
-                .clipShape(RoundedRectangle(cornerRadius: 2.5, style: .continuous))
-                .shadow(color: .black.opacity(0.6), radius: 1.5, x: 0, y: 0.5)
-                .offset(y: -size / 2 - 10)
-        }
-    }
 
     // MARK: - Aspect Fit Helper
 

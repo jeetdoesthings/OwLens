@@ -44,7 +44,10 @@ for key in ('activeVideoMinFrameDuration', 'activeVideoMaxFrameDuration'):
     if not abs(float(r['capture'][key]) - 1/24) < 1e-6:
         sys.exit("Sensor did not hold the 24 fps setting")
 media = r['media']
-expected_size = (1920, 1080) if '-OwLensTestHD' in args else (2016, 1512)
+native = '-OwLensTestNative' in args
+expected_size = (4032, 3024) if native else ((1920, 1080) if '-OwLensTestHD' in args else (2016, 1512))
+if native and (int(r['capture']['rawWidth']) < 4032 or int(r['capture']['rawHeight']) < 3024):
+    sys.exit('Insufficient native Bayer dimensions')
 curve = 'AppleLog2' if '-OwLensTestAppleLog' in args else 'SLog3'
 if ((media['videoWidth'], media['videoHeight']) != expected_size or curve not in r['file']
         or media['videoCodec'] != 'hvc1' or media['videoBitDepth'] != 10

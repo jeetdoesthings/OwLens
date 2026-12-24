@@ -333,7 +333,7 @@ struct ControlsView: View {
 
     private var centerStatusGroup: some View {
         HStack(spacing: 6) {
-            // Resolution / Format Button (OG 4:3 / 1080 16:9)
+            // Resolution and framing
             formatPill
 
             // Log Profile Selector Button (Single tap cycles, long-press opens drawer)
@@ -345,35 +345,36 @@ struct ControlsView: View {
     }
 
     private var formatPill: some View {
-        HStack(spacing: 3) {
-            Text(viewModel.selectedFormat.shortLabel)
-                .font(.appFont(.bold, size: 12))
-                .foregroundColor(isTopLocked ? OwLensTheme.textDisabled : OwLensTheme.textPrimary)
-                .lineLimit(1)
-                .fixedSize()
-
-            Text(viewModel.selectedFormat == .openGate ? "4:3" : "16:9")
-                .font(.appMono(.medium, size: 8))
-                .foregroundColor(isTopLocked ? OwLensTheme.textDisabled : OwLensTheme.textSecondary)
-                .lineLimit(1)
-                .fixedSize()
-        }
-        .padding(.horizontal, 7)
-        .frame(height: 30)
-        .glassPanel(cornerRadius: OwLensTheme.radiusCard, interactive: true)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard !isTopLocked else { return }
+        let format = viewModel.selectedFormat
+        let locked = isTopLocked || viewModel.isSwitchingLens
+        return Button {
             Haptics.selection()
-            viewModel.cycleFormat()
-        }
-        .onLongPressGesture(minimumDuration: 0.45) {
-            guard !isTopLocked else { return }
-            Haptics.impact(.medium)
             viewModel.togglePanel(.format)
+        } label: {
+            HStack(spacing: 4) {
+                Text(format == .openGate ? "2K" : format.shortLabel)
+                    .font(.appFont(.bold, size: 12))
+                    .foregroundColor(OwLensTheme.textPrimary)
+                Text(format.openAspect ? "4:3" : "16:9")
+                    .font(.appMono(.medium, size: 8))
+                    .foregroundColor(OwLensTheme.textSecondary)
+                Image(systemName: viewModel.activePanel == .format ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundColor(OwLensTheme.textSecondary)
+            }
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 7)
+            .frame(height: 30)
+            .glassPanel(cornerRadius: OwLensTheme.radiusCard, interactive: !locked)
+            .contentShape(Rectangle())
         }
-        .disabled(isTopLocked)
-        .opacity(isTopLocked ? 0.4 : 1.0)
+        .buttonStyle(.plain)
+        .disabled(locked)
+        .opacity(locked ? 0.4 : 1)
+        .accessibilityLabel("Resolution")
+        .accessibilityValue(format.displayName + ", " + format.detailLabel)
+        .accessibilityHint("Shows available resolutions")
     }
 
     private var logCurvePill: some View {
@@ -590,13 +591,12 @@ struct ControlsView: View {
                 viewModel.togglePanel(.wb)
             }
 
-            // Focus Mode (AF-L vs MF)
             deckTile(
                 title: "FOCUS",
-                value: viewModel.isFocusLocked ? "AF-L" : (viewModel.isAutoFocus ? "TAP" : "MF"),
-                subvalue: viewModel.isFocusLocked ? "LOCKED" : (viewModel.isAutoFocus ? "AF" : String(format: "%.2f", viewModel.focusLensPosition)),
+                value: viewModel.supportsManualFocus ? "MF" : "FIXED",
+                subvalue: viewModel.supportsManualFocus ? String(format: "%.2f", viewModel.focusLensPosition) : "LENS",
                 isSelected: viewModel.activePanel == .focus,
-                isDisabled: exposureControlsDisabled,
+                isDisabled: !viewModel.supportsManualFocus || (exposureControlsDisabled && !viewModel.canPullFocus),
                 width: 64
             ) {
                 viewModel.togglePanel(.focus)
@@ -704,7 +704,8 @@ struct ControlsView: View {
                 }
 
                 ZStack(alignment: .bottom) {
-                    if let panel = viewModel.activePanel, !viewModel.isRecording, !viewModel.isSaving {
+                    if let panel = viewModel.activePanel, !viewModel.isSaving,
+                       !viewModel.isRecording || (panel == .focus && viewModel.canPullFocus) {
                         floatingAdjustmentPanel(panel)
                             .id(panel)
                             .transition(windowTransition)
@@ -773,7 +774,7 @@ struct ControlsView: View {
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 10)
-        .frame(maxWidth: panel == .focus ? 320 : (panel == .mic || panel == .bitrate ? 360 : 560))
+        .frame(maxWidth: panel == .focus ? 360 : (panel == .mic || panel == .bitrate ? 360 : 560))
         .glassPanel(cornerRadius: OwLensTheme.radiusLg, border: OwLensTheme.glassBorderActive, background: Color.black.opacity(0.32))
         .shadow(color: Color.black.opacity(0.35), radius: 14, x: 0, y: 5)
     }
@@ -918,7 +919,7 @@ struct ControlsView: View {
         VStack(alignment: .leading, spacing: 10) {
             drawerHeaderRow(
                 title: "WHITE BALANCE",
-                isAutoOn: $viewModel.isAutoWhiteBalanceEnabled,
+                isAutoOn: Binding(get: { viewModel.isAutoWhiteBalanceEnabled }, set: { viewModel.setAutoWBFromPanel($0) }),
                 autoLabel: "AUTO"
             )
 
@@ -986,101 +987,165 @@ struct ControlsView: View {
     }
 
     private var focusDrawerContent: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ZStack {
-                HStack(spacing: 8) {
-                    Text("FOCUS")
-                        .font(.appMono(.semiBold, size: 10))
-                        .foregroundColor(OwLensTheme.textSecondary)
-                        .tracking(1.2)
-                        .allowsHitTesting(false)
-                    Spacer(minLength: 0)
-                    drawerCloseButton
-                }
-                focusModeSelector
-            }
-            .frame(height: 44)
-
-            // AF and MF share the same footprint; switching mode never expands the glass.
-            ZStack {
-                if viewModel.isAutoFocus {
-                    HStack(spacing: 10) {
-                        Image(systemName: viewModel.isFocusLocked ? "lock.fill" : "viewfinder")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundColor(viewModel.isFocusLocked ? OwLensTheme.audioNominal : OwLensTheme.textPrimary)
-                            .accessibilityHidden(true)
-                        Text(viewModel.isFocusLocked ? "Focus locked · tap to refocus" : "Tap subject to focus")
-                            .font(.appFont(.medium, size: 12))
-                            .foregroundColor(OwLensTheme.textPrimary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
+        let busy = viewModel.pullingTo != nil
+        let ready = viewModel.canAdjustFocus
+        return VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                ForEach(CameraViewModel.FocusMark.allCases, id: \.self) { mark in
+                    let position = viewModel.focusMarks[mark].map { String(format: "%.2f", $0) } ?? "—"
+                    focusButton("Set " + mark.rawValue + "  " + position, enabled: ready && !busy) {
+                        viewModel.saveFocusMark(mark)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 8)
-                    .transition(.opacity)
-                } else {
-                    focusStepper
-                        .transition(.opacity)
                 }
+                drawerCloseButton
             }
-            .frame(height: 44)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: viewModel.isAutoFocus)
+            focusStepper
+                .frame(height: 44)
+                .disabled(!ready)
+
+            HStack(spacing: 8) {
+                Text(String(format: "%.1fs", viewModel.pullSeconds))
+                    .font(.appMono(.semiBold, size: 12))
+                    .monospacedDigit()
+                    .frame(width: 44)
+                Slider(value: $viewModel.pullSeconds, in: 0.5...10, step: 0.1)
+                    .tint(OwLensTheme.textPrimary)
+                    .accessibilityLabel("Focus pull duration")
+                    .accessibilityValue(String(format: "%.1f seconds", viewModel.pullSeconds))
+                Menu {
+                    Picker("Focus curve", selection: $viewModel.pullCurve) {
+                        ForEach(FocusCurve.allCases, id: \.self) { curve in
+                            Text(curve.rawValue).tag(curve)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(viewModel.pullCurve.rawValue)
+                        Image(systemName: "chevron.down").font(.system(size: 9))
+                    }
+                    .font(.appFont(.bold, size: 11))
+                    .foregroundColor(OwLensTheme.textPrimary)
+                    .frame(width: 100, height: 30)
+                    .glassPanel(cornerRadius: OwLensTheme.radiusCard, interactive: true)
+                    .frame(height: 44)
+                }
+                .accessibilityLabel("Focus curve")
+                .accessibilityValue(viewModel.pullCurve.rawValue)
+            }
+            .disabled(busy || !ready)
+
+            HStack(spacing: 6) {
+                pullButton(.a)
+                focusButton("Stop", enabled: busy) { viewModel.stopFocusPull() }
+                pullButton(.b)
+            }
         }
     }
 
-    private var focusModeSelector: some View {
-        let auto = viewModel.isAutoFocus
-        let disabled = isTopLocked || viewModel.isSwitchingLens
-        return cyclingGlassPill(
-            title: auto ? "AF" : "MF",
-            width: 52,
-            disabled: disabled,
-            accessibilityTitle: "Focus mode",
-            accessibilityValue: auto ? "Autofocus" : "Manual focus"
-        ) {
-            viewModel.chooseFocusMode(auto: !auto)
+    private func pullButton(_ mark: CameraViewModel.FocusMark) -> some View {
+        let active = viewModel.pullingTo == mark
+        let available = viewModel.focusMarks[mark].map { $0 != viewModel.focusLensPosition } ?? false
+        return focusButton((active ? "Pulling " : "To ") + mark.rawValue,
+                           enabled: viewModel.canAdjustFocus && available && !active, active: active) {
+            viewModel.pullFocus(to: mark)
         }
+    }
+
+    private func focusButton(_ title: String, enabled: Bool, active: Bool = false,
+                             action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.selection()
+            action()
+        } label: {
+            Text(title)
+                .font(.appFont(.bold, size: 12))
+                .monospacedDigit()
+                .lineLimit(1)
+                .foregroundColor(active ? OwLensTheme.audioNominal :
+                                    (enabled ? OwLensTheme.textPrimary : OwLensTheme.textDisabled))
+                .frame(maxWidth: .infinity, minHeight: 30)
+                .glassPanel(cornerRadius: OwLensTheme.radiusCard, interactive: enabled)
+                .frame(height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
     }
 
     private var formatDrawerContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            drawerHeader(title: "FORMAT")
+        VStack(alignment: .leading, spacing: 6) {
+            drawerHeader(title: "RESOLUTION")
+            if viewModel.availableFormats.isEmpty {
+                Text("No supported resolutions for this lens")
+                    .font(.appFont(.medium, size: 12))
+                    .foregroundColor(OwLensTheme.textSecondary)
+            } else {
+                resolutionRow(openGate: true)
+                resolutionRow(openGate: false)
+            }
+        }
+        .disabled(viewModel.isSwitchingLens || isTopLocked)
+    }
 
-            // Resolution Section
-            VStack(alignment: .leading, spacing: 5) {
-                Text("RESOLUTION")
-                    .font(.appMono(.medium, size: 8))
-                    .foregroundColor(OwLensTheme.textMuted)
-
-                HStack(spacing: 6) {
-                    ForEach(RecordingFormat.allCases) { fmt in
-                        let isSelected = viewModel.selectedFormat == fmt
-                        Button {
-                            Haptics.selection()
-                            if fmt == .openGate && (viewModel.selectedCodec == .proRes422 || viewModel.selectedCodec == .proRes422HQ) {
-                                viewModel.selectedCodec = .hevc
-                            }
-                            viewModel.selectedFormat = fmt
-                        } label: {
-                            VStack(spacing: 3) {
-                                Text(fmt.displayName)
-                                    .font(.appFont(isSelected ? .semiBold : .regular, size: 11))
-                                    .foregroundColor(isSelected ? OwLensTheme.selectedInk : OwLensTheme.textPrimary)
-                                Text(fmt.detailLabel)
-                                    .font(.appMono(.regular, size: 9))
-                                    .foregroundColor(isSelected ? OwLensTheme.selectedInk.opacity(0.5) : OwLensTheme.textMuted)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .glassSelection(selected: isSelected, radius: OwLensTheme.radiusCard)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
+    @ViewBuilder
+    private func resolutionRow(openGate: Bool) -> some View {
+        let formats = viewModel.availableFormats.filter { $0.openAspect == openGate }
+            .sorted { $0.width < $1.width }
+        if !formats.isEmpty {
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(openGate ? "4:3" : "16:9")
+                        .font(.appMono(.bold, size: 12))
+                        .foregroundColor(OwLensTheme.textPrimary)
+                    Text(openGate ? "Open Gate" : "Widescreen")
+                        .font(.appFont(.medium, size: 10))
+                        .foregroundColor(OwLensTheme.textSecondary)
+                }
+                .frame(width: 72, alignment: .leading)
+                ForEach(formats) { format in
+                    resolutionChoice(format)
                 }
             }
-
         }
+    }
+
+    private func resolutionChoice(_ format: RecordingFormat) -> some View {
+        let selected = format == viewModel.selectedFormat
+        let title: String
+        switch format {
+        case .openGate: title = "2K"
+        case .hd169: title = "1080p"
+        case .gate27: title = "2.7K"
+        case .uhd: title = "4K UHD"
+        case .gate4K: title = "4K"
+        }
+        return Button {
+            Haptics.selection()
+            viewModel.selectResolution(format)
+        } label: {
+            VStack(spacing: 3) {
+                HStack(spacing: 4) {
+                    if selected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    Text(title).font(.appFont(.bold, size: 12))
+                }
+                Text(format.detailLabel)
+                    .font(.appMono(.medium, size: 10))
+                    .foregroundColor(selected ? OwLensTheme.selectedInk.opacity(0.75) : OwLensTheme.textSecondary)
+            }
+            .foregroundColor(selected ? OwLensTheme.selectedInk : OwLensTheme.textPrimary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .frame(maxWidth: .infinity, minHeight: 46)
+            .glassSelection(selected: selected, radius: OwLensTheme.radiusCard)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title + (format.openAspect ? " Open Gate, 4 by 3" : " Widescreen, 16 by 9"))
+        .accessibilityValue(format.detailLabel)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var availableBitrates: [BitratePreset] {
@@ -1090,7 +1155,7 @@ struct ControlsView: View {
     private var bitrateDrawerContent: some View {
         let isHEVC = viewModel.selectedCodec == .hevc
         return VStack(alignment: .leading, spacing: 8) {
-            drawerHeader(title: "CODEC & BITRATE")
+            drawerHeader(title: "ENCODING")
 
             HStack(spacing: 8) {
                 EncodingMenuControl(
@@ -1102,6 +1167,16 @@ struct ControlsView: View {
                     value: isHEVC ? viewModel.selectedBitrate.displayName : "Fixed quality",
                     field: .bitrate, expanded: encodingDropdown == .bitrate, enabled: isHEVC
                 ) { toggleEncodingDropdown(.bitrate) }
+                if #available(iOS 17.4, *), isHEVC, viewModel.selectedCurve != .linear {
+                    EncodingMenuControl(
+                        title: "CHROMA", value: viewModel.preferHEVC422 ? "4:2:2" : "4:2:0",
+                        field: nil, expanded: false, enabled: true
+                    ) {
+                        encodingDropdown = nil
+                        Haptics.selection()
+                        viewModel.preferHEVC422.toggle()
+                    }
+                }
             }
             .disabled(isTopLocked || viewModel.isSwitchingLens || viewModel.isSwitchingMic)
         }
@@ -1212,7 +1287,7 @@ struct ControlsView: View {
     private func selectVideoCodec(_ codec: VideoCodecOption) {
         guard !isTopLocked, !viewModel.isSwitchingLens, !viewModel.isSwitchingMic,
               VideoCodecOption.availableCases.contains(codec) else { return }
-        if codec != .hevc && viewModel.selectedFormat == .openGate { viewModel.selectedFormat = .hd169 }
+        if codec != .hevc && viewModel.selectedFormat.requiresHEVC { viewModel.selectedFormat = .hd169 }
         viewModel.selectedCodec = codec
     }
 
@@ -1601,7 +1676,7 @@ struct ControlsView: View {
             focusNudgeButton(symbol: "minus", label: "Decrease lens position",
                              disabled: viewModel.focusLensPosition <= 0, delta: -1)
 
-            Slider(value: $viewModel.focusLensPosition, in: 0...1)
+            Slider(value: Binding(get: { viewModel.focusLensPosition }, set: { viewModel.adjustFocus($0) }), in: 0...1)
                 .tint(OwLensTheme.textPrimary)
                 .accessibilityLabel("Manual lens position")
 
@@ -1848,14 +1923,20 @@ private struct EncodingOptionButtonStyle: ButtonStyle {
 private struct EncodingMenuControl: View {
     let title: String
     let value: String
-    let field: EncodingField
+    let field: EncodingField?
     let expanded: Bool
     let enabled: Bool
     let action: () -> Void
 
+    private var icon: String {
+        guard enabled else { return "lock" }
+        guard field != nil else { return "arrow.triangle.2.circlepath" }
+        return expanded ? "chevron.up" : "chevron.down"
+    }
+
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title)
                         .font(.appMono(.medium, size: 9))
@@ -1867,12 +1948,12 @@ private struct EncodingMenuControl: View {
                         .minimumScaleFactor(0.8)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: enabled ? (expanded ? "chevron.up" : "chevron.down") : "lock")
+                Image(systemName: icon)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundColor(OwLensTheme.textSecondary)
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 9)
             .frame(height: 44)
             .frame(maxWidth: .infinity)
             .glassPanel(cornerRadius: OwLensTheme.radiusCard,
@@ -1886,8 +1967,12 @@ private struct EncodingMenuControl: View {
         .opacity(enabled ? 1 : 0.6)
         .accessibilityLabel(title)
         .accessibilityValue(value + (expanded ? ", expanded" : ""))
-        .accessibilityHint(enabled ? "Opens available options" : "Fixed by codec")
-        .anchorPreference(key: EncodingFieldAnchorKey.self, value: .bounds) { [field: $0] }
+        .accessibilityHint(field == nil ? "Switches between 4:2:0 and 4:2:2" :
+                            (enabled ? "Opens available options" : "Fixed by codec"))
+        .anchorPreference(key: EncodingFieldAnchorKey.self, value: .bounds) { anchor in
+            guard let field else { return [:] }
+            return [field: anchor]
+        }
     }
 }
 

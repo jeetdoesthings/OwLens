@@ -860,18 +860,18 @@ fragment float4 displayFragment(
         zebraAlpha = mix(0.18f, 1.0f, stripe) * 0.85f * clipStrength;
     }
 
-    // ── Cinema 3x3 Sobel Focus Peaking ──
-    // Minimal, ultra-precise cinema focus peaking that detects high-frequency optical
-    // edges on in-focus focal planes without flooding textures, surfaces, or noise.
+    // Focus peaking uses the source image before the display LUT.
     float3 peakColor = float3(0.0f, 1.0f, 0.25f);
     if (uniforms.peakingColor == 1) peakColor = float3(1.0f, 0.1f, 0.1f);
     else if (uniforms.peakingColor == 2) peakColor = float3(1.0f);
     else if (uniforms.peakingColor == 3) peakColor = float3(1.0f, 0.9f, 0.05f);
     float peakAlpha = 0.0f;
     if (uniforms.showFocusPeaking > 0) {
-        // Tight single-pixel sampling at source texture resolution ensures
-        // only razor-sharp high spatial frequency transitions are captured.
-        float2 texel = 1.0f / float2(tex.get_width(), tex.get_height());
+        // Widen the stencil slightly when downsampling so a sharp edge
+        // between two display pixels still reaches the sharpness threshold.
+        float2 source = float2(tex.get_width(), tex.get_height());
+        float footprint = source.x / (float(uniforms.destSize.x) * magnification);
+        float2 texel = (1.0f + 0.35f * saturate(footprint - 1.0f)) / source;
         constexpr float3 lumaW = float3(0.2627f, 0.6780f, 0.0593f);
 
         float tl = dot(tex.sample(s, uv + float2(-texel.x, -texel.y)).rgb, lumaW);
@@ -887,16 +887,39 @@ fragment float4 displayFragment(
         float gy = (bl + 2.0f * bc + br) - (tl + 2.0f * tc + tr);
         float edgeMag = length(float2(gx, gy));
 
-        // Normalize edge magnitude by local luminance to compensate for log compression in highlights
-        float localLuma = max(tc, 0.10f);
-        float normEdge = edgeMag / localLuma;
-
-        // Minimalist threshold: rejects surfaces, soft gradients, and noise,
-        // delivering delicate hairline outlines strictly on critical focus edges.
-        float sensitivityScale = uniforms.peakingSensitivity == 0 ? 1.5f
-                               : (uniforms.peakingSensitivity == 2 ? 0.65f : 1.0f);
-        float peakStrength = smoothstep(0.08f * sensitivityScale, 0.24f * sensitivityScale, normEdge);
-        peakAlpha = peakStrength * peakStrength * 0.85f;
+        // Divide out the Sobel weights. A floor in log code values keeps
+        // noise in dark regions from being magnified into bright dots.
+        float fine = edgeMag * 0.25f;
+        float mean = (tc + bc + ml + mr) * 0.25f;
+        float sensitivity = uniforms.peakingSensitivity == 0 ? 1.4f
+                          : (uniforms.peakingSensitivity == 2 ? 0.72f : 1.0f);
+        float threshold = (0.019f + 0.034f * mean) * sensitivity;
+        if (fine > threshold) {
+            // Follow the edge in both directions. A real contour should
+            // keep the same light-to-dark direction on either side.
+            float2 normal = float2(gx, gy) / edgeMag;
+            float2 across = normal * texel * 2.5f;
+            float2 along = float2(-normal.y, normal.x) * texel * 1.6f;
+            float a = dot(tex.sample(s, uv + along + across).rgb -
+                          tex.sample(s, uv + along - across).rgb, lumaW);
+            float b = dot(tex.sample(s, uv - along + across).rgb -
+                          tex.sample(s, uv - along - across).rgb, lumaW);
+            float continuity = smoothstep(0.4f, 0.95f, min(a, b) / threshold);
+            // A broad, defocused transition has much less contrast over
+            // the inner samples than over the outer ones. Suppress it even if it is bright.
+            float wide = max(0.5f * (a + b), threshold);
+            float sharpness = smoothstep(0.50f, 0.80f, fine / wide);
+            float contrast = smoothstep(threshold, threshold * 1.6f, fine);
+            // Both outer samples can land on the background of a fine line.
+            // Look for matching contrast in the two adjacent rows or columns
+            // of the Sobel stencil. Isolated dots lack this local support.
+            float support = abs(gx) >= abs(gy)
+                ? min((tr - tl) * normal.x, (br - bl) * normal.x)
+                : min((bl - tl) * normal.y, (br - tr) * normal.y);
+            float line = smoothstep(0.75f, 1.5f, support / threshold)
+                       * (1.0f - smoothstep(0.3f, 0.8f, wide / fine));
+            peakAlpha = contrast * max(0.85f * continuity * sharpness, 0.65f * line);
+        }
     }
 
     // If rendering ONLY HUD overlay graphics over the stock hardware camera preview:
@@ -1118,7 +1141,7 @@ kernel void cropAndPack420Experiment(
 {
     uint2 uvSize(dstUV.get_width(), dstUV.get_height());
     if (any(gid >= uvSize)) return;
-    uint2 size(logDst.get_width(), logDst.get_height());
+    uint2 size(dstY.get_width(), dstY.get_height());
     uint baseX = gid.x * 2u;
     uint baseY = gid.y * 2u;
     // Swift selects this kernel only for exact even-size plane layouts.
@@ -1131,10 +1154,15 @@ kernel void cropAndPack420Experiment(
     half4 l10 = cropLogForPackingExperiment(src, fullRaw, crop, curveType, size, p10Coord);
     half4 l01 = cropLogForPackingExperiment(src, fullRaw, crop, curveType, size, p01Coord);
     half4 l11 = cropLogForPackingExperiment(src, fullRaw, crop, curveType, size, p11Coord);
-    logDst.write(float4(l00), p00Coord);
-    logDst.write(float4(l10), p10Coord);
-    logDst.write(float4(l01), p01Coord);
-    logDst.write(float4(l11), p11Coord);
+    if (logDst.get_width() == uvSize.x && logDst.get_height() * 2u == size.y) {
+        float3 rgb = (float3(l00.rgb) + float3(l10.rgb) + float3(l01.rgb) + float3(l11.rgb)) * 0.25f;
+        logDst.write(float4(rgb, min(min(l00.a, l10.a), min(l01.a, l11.a))), gid);
+    } else {
+        logDst.write(float4(l00), p00Coord);
+        logDst.write(float4(l10), p10Coord);
+        logDst.write(float4(l01), p01Coord);
+        logDst.write(float4(l11), p11Coord);
+    }
     float3 p00 = float3(l00.rgb);
     float3 p10 = float3(l10.rgb);
     float3 p01 = float3(l01.rgb);
@@ -1187,6 +1215,20 @@ kernel void cropAndPack420Experiment(
         if (baseX + 1u < dstYW && baseY + 1u < dstYH) {
             dstY.write(float4(normY11, 0.0f, 0.0f, 1.0f), uint2(baseX + 1u, baseY + 1u));
         }
+    }
+
+    // Full-height chroma preserves independent colour on both rows.
+    if (uvSize.y == size.y) {
+        for (uint row = 0; row < 2; ++row) {
+            float3 rgb = 0.5f * (row == 0 ? p00 + p10 : p01 + p11);
+            float luma = 0.5f * (row == 0 ? y00 + y10 : y01 + y11);
+            float cb = clamp((rgb.b - luma) * kInvChromaB, -0.5f, 0.5f);
+            float cr = clamp((rgb.r - luma) * kInvChromaR, -0.5f, 0.5f);
+            dstUV.write(float4(pack10VideoRange(metal::fma(cb, kScaleC, kOffsetC)),
+                               pack10VideoRange(metal::fma(cr, kScaleC, kOffsetC)), 0, 1),
+                        uint2(gid.x, baseY + row));
+        }
+        return;
     }
 
     // ITU-R BT.2020 / HEVC Type 0 horizontally left-cosited chroma sampling:

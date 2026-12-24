@@ -7,6 +7,45 @@ import os
 import Metal
 import IOSurface
 
+enum FocusCurve: String, CaseIterable, Sendable {
+    case linear = "Linear"
+    case easeIn = "Ease In"
+    case easeOut = "Ease Out"
+    case cinematic = "Cinematic"
+
+    func fraction(_ time: Double) -> Double {
+        let t = min(1, max(0, time))
+        switch self {
+        case .linear: return t
+        case .easeIn: return t * t
+        case .easeOut: return t * (2 - t)
+        case .cinematic: return t * t * (3 - 2 * t)
+        }
+    }
+}
+
+struct FocusPull: Sendable {
+    let from: Float
+    let to: Float
+    let start: Double
+    let duration: Double
+    let curve: FocusCurve
+
+    func position(at time: Double) -> Float {
+        if time >= start + duration { return to }
+        return from + (to - from) * Float(curve.fraction((time - start) / duration))
+    }
+}
+
+enum FocusGeometry {
+    static func sensorPoint(_ point: CGPoint, sourceAspect: CGFloat, outputAspect: CGFloat,
+                            zoom: CGFloat, flipped: Bool) -> CGPoint {
+        let scale: CGFloat = (flipped ? -1 : 1) / max(1, zoom)
+        return CGPoint(x: 0.5 + (point.x - 0.5) * scale * min(1, outputAspect / sourceAspect),
+                       y: 0.5 + (point.y - 0.5) * scale * min(1, sourceAspect / outputAspect))
+    }
+}
+
 /// Exposure metering modes supported by the camera pipeline.
 enum MeteringMode: String, CaseIterable, Identifiable, Sendable {
     case matrix = "MATRIX"
@@ -883,8 +922,10 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     private func applyDefaultCameraModes(on camera: AVCaptureDevice) throws {
         try camera.lockForConfiguration()
         defer { camera.unlockForConfiguration() }
-        if camera.isFocusModeSupported(.autoFocus) {
-            camera.focusMode = .autoFocus
+        if Self.supportsManualFocus(camera) {
+            camera.setFocusModeLocked(lensPosition: requestedFocus, completionHandler: nil)
+        } else if camera.isFocusModeSupported(.locked) {
+            camera.focusMode = .locked
         }
         try applyRequestedExposureLocked(on: camera)
         if camera.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
@@ -1724,58 +1765,219 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
 
     // MARK: - Focus API
 
-    func setManualFocus(lensPosition: Float) {
-        captureQueue.async { [weak self] in
-            guard let self, let device = self.device else { return }
-            // setFocusModeLocked raises NSInvalidArgumentException ("Unsupported
-            // focusMode") when .locked isn't supported (e.g. front camera / simulator)
-            // and when lensPosition is outside the [0, 1] AVCaptureLensPosition range.
-            // Clamp defensively and guard the mode before invoking it.
-            let position = min(1.0, max(0.0, lensPosition))
-            do {
-                try device.lockForConfiguration()
-                if device.isFocusModeSupported(.locked) {
-                    device.setFocusModeLocked(lensPosition: position, completionHandler: nil)
-                } else if device.isFocusModeSupported(.autoFocus) {
-                    device.focusMode = .autoFocus
-                    print("[CaptureController] Manual focus (.locked) unsupported — using auto focus")
-                }
-                device.unlockForConfiguration()
-            } catch {
-                print("[CaptureController] Error setting manual focus: \(error)")
-            }
+    // Lens position is session-local. Reapply it on capture graph rebuilds.
+    static let farthestFocus: Float = 1
+    private var requestedFocus = CaptureController.farthestFocus
+
+    static func supportsManualFocus(_ device: AVCaptureDevice) -> Bool {
+        device.isLockingFocusWithCustomLensPositionSupported && device.isFocusModeSupported(.locked)
+    }
+
+    // Protected by captureLock. Slider events replace the target, so the
+    // capture queue never has to replay a backlog of finger movements.
+    struct RecordingFocus {
+        private var pending: Float?
+        private(set) var inFlight = false
+        private(set) var pull: FocusPull?
+        private(set) var last: Float?
+        private var step = 0
+        private var lastFrame: Int?
+
+        mutating func start(_ move: FocusPull) {
+            pending = nil
+            pull = move
+            step = 0
+            lastFrame = nil
+            last = move.from
+        }
+
+        mutating func clearTargets() {
+            pending = nil
+            pull = nil
+            last = nil
+        }
+
+        mutating func request(_ position: Float) {
+            guard position.isFinite else { return }
+            pull = nil
+            pending = min(1, max(0, position))
+        }
+
+        // Advance by at most one 24 fps step per delivered frame. If a
+        // callback is late, extend the move instead of jumping ahead.
+        mutating func samplePull(frame: Int?) -> Float? {
+            guard !inFlight, let move = pull else { return nil }
+            if let frame, frame == lastFrame { return nil }
+            lastFrame = frame
+            let count = max(1, Int((move.duration * 24).rounded()))
+            step += 1
+            let target = step >= count ? move.to :
+                move.position(at: move.start + move.duration * Double(step) / Double(count))
+            if step >= count { pull = nil }
+            guard target != last else { return nil }
+            last = target
+            inFlight = true
+            return target
+        }
+
+        mutating func take() -> Float? {
+            guard !inFlight else { return nil }
+            guard let target = pending else { return nil }
+            pending = nil
+            guard target != last else { return nil }
+            last = target
+            inFlight = true
+            return target
+        }
+
+        mutating func complete(failed: Bool = false) {
+            inFlight = false
+            if failed { last = nil }
         }
     }
 
-    func restoreContinuousAutoFocus() {
+    private var recordingFocus = RecordingFocus()
+
+    func startFocusPull(_ move: FocusPull) {
+        captureLock.withLock { recordingFocus.start(move) }
+    }
+
+    var pullProgress: (position: Float?, finished: Bool) {
+        captureLock.withLock {
+            (recordingFocus.last, recordingFocus.pull == nil && !recordingFocus.inFlight)
+        }
+    }
+
+    func cancelFocusPull() -> Float? {
+        captureLock.withLock {
+            let position = recordingFocus.last
+            recordingFocus.clearTargets()
+            return position
+        }
+    }
+
+    var recordingSensorAspect: CGFloat {
+        captureLock.withLock {
+            recordingRawHeight > 0 ? CGFloat(recordingRawWidth) / CGFloat(recordingRawHeight) : 4.0 / 3.0
+        }
+    }
+
+    // Accessed only on captureQueue. One-shot AF returns to locked mode
+    // after its scan. Bound the wait and never change exposure metering.
+    private struct Refocus {
+        let camera: AVCaptureDevice
+        let point: CGPoint
+        let deadline: Double
+        let completion: @Sendable (Float?, Bool) -> Void
+        var started = false
+    }
+    private var refocus: Refocus?
+
+    func refocusOnce(at point: CGPoint, completion: @escaping @Sendable (Float?, Bool) -> Void) {
+        let session = activeRecordingSessionID
         captureQueue.async { [weak self] in
-            guard let self, let camera = self.activeDevice else { return }
+            guard let self, self.activeRecordingSessionID == session,
+                  self.refocus == nil, let camera = self.device,
+                  camera.isFocusPointOfInterestSupported, camera.isFocusModeSupported(.autoFocus),
+                  Self.supportsManualFocus(camera) else { completion(nil, false); return }
+            self.captureLock.withLock { self.recordingFocus.clearTargets() }
+            self.refocus = Refocus(camera: camera, point: point, deadline: CACurrentMediaTime() + 2,
+                                   completion: completion)
+            self.advanceRefocus()
+        }
+    }
+
+    private func advanceRefocus() {
+        guard let scan = refocus else { return }
+        let camera = scan.camera
+        guard camera === device, CACurrentMediaTime() < scan.deadline else {
+            finishRefocus(success: false)
+            return
+        }
+        if scan.started {
+            if camera.focusMode == .locked && !camera.isAdjustingFocus {
+                finishRefocus(success: true)
+            }
+            return
+        }
+        guard !captureLock.withLock({ recordingFocus.inFlight }) else { return }
+        do {
+            try camera.lockForConfiguration()
+            defer { camera.unlockForConfiguration() }
+            camera.focusPointOfInterest = scan.point
+            camera.focusMode = .autoFocus
+            refocus?.started = true
+        } catch { finishRefocus(success: false) }
+    }
+
+    private func finishRefocus(success: Bool) {
+        guard let scan = refocus else { return }
+        refocus = nil
+        let camera = scan.camera
+        guard camera === device else { scan.completion(nil, false); return }
+        if scan.started && camera.focusMode != .locked {
             do {
                 try camera.lockForConfiguration()
-                if camera.isFocusModeSupported(.continuousAutoFocus) {
-                    camera.focusMode = .continuousAutoFocus
-                }
+                camera.focusMode = .locked
                 camera.unlockForConfiguration()
-            } catch {
-                print("[CaptureController] Error restoring continuous autofocus: \(error)")
-            }
+            } catch { scan.completion(nil, false); return }
+        }
+        let value = camera.lensPosition
+        guard (0...1).contains(value) else { scan.completion(nil, false); return }
+        requestedFocus = value
+        scan.completion(value, success)
+    }
+
+    func requestRecordingFocus(_ position: Float) {
+        captureLock.withLock {
+            if currentRecordingSessionID != 0 { recordingFocus.request(position) }
         }
     }
 
-    func setFocusPointOfInterest(_ point: CGPoint) {
+    // RAW submissions take priority over lens configuration.
+    private func applyFocusIfNeeded() {
+        if refocus != nil {
+            advanceRefocus()
+            return
+        }
+        guard let (session, position) = captureLock.withLock({ () -> (UInt64, Float)? in
+            let frame = currentRecordingSessionID == 0 ? nil : recordingRawFrames
+            guard let target = recordingFocus.take() ?? recordingFocus.samplePull(frame: frame) else { return nil }
+            return (currentRecordingSessionID, target)
+        }) else { return }
+        guard let device, Self.supportsManualFocus(device) else {
+            captureLock.withLock { recordingFocus.complete(failed: true) }
+            return
+        }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            requestedFocus = position
+            device.setFocusModeLocked(lensPosition: position) { [weak self] _ in
+                guard let self else { return }
+                self.captureLock.withLock {
+                    if self.currentRecordingSessionID == session { self.recordingFocus.complete() }
+                }
+            }
+        } catch {
+            captureLock.withLock { recordingFocus.complete(failed: true) }
+            print("[CaptureController] Manual recording focus failed: \(error)")
+        }
+    }
+
+
+    func setManualFocus(lensPosition: Float) {
+        guard lensPosition.isFinite else { return }
         captureQueue.async { [weak self] in
-            guard let self, let device = self.activeDevice ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else { return }
+            guard let self, let device = self.device, Self.supportsManualFocus(device) else { return }
+            self.captureLock.withLock { self.recordingFocus.clearTargets() }
             do {
                 try device.lockForConfiguration()
-                if device.isFocusPointOfInterestSupported {
-                    device.focusPointOfInterest = point
-                }
-                if device.isFocusModeSupported(.autoFocus) {
-                    device.focusMode = .autoFocus
-                }
-                device.unlockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                self.requestedFocus = min(1, max(0, lensPosition))
+                device.setFocusModeLocked(lensPosition: self.requestedFocus, completionHandler: nil)
             } catch {
-                print("[CaptureController] Failed to set focus point: \(error)")
+                print("[CaptureController] Error setting manual focus: \(error)")
             }
         }
     }
@@ -1825,6 +2027,8 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     func stopSession() {
         captureQueue.async { [weak self] in
             guard let self else { return }
+            self.captureLock.withLock { self.recordingFocus.clearTargets() }
+            self.finishRefocus(success: false)
             self.wantsRunningSession = false
             self.setAudioDeliveryEnabledOnQueue(false)
             self.captureTimer?.cancel()
@@ -1902,8 +2106,10 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     func setRecordingMode(_ recording: Bool, drainTail: Bool = false, onStarted: (@Sendable (UInt64) -> Void)? = nil) {
         // Serialize session tagging and ID publication with RAW submissions.
         captureQueue.sync {
+        finishRefocus(success: false)
         captureLock.withLock {
             pendingWideWake = nil
+            recordingFocus = RecordingFocus()
             isRecordingMode = recording
             if recording {
                 recordingCaptureRequests = 0
@@ -2145,6 +2351,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
             self.captureTickID &+= 1
             self.wideTickStartedAt = DispatchTime.now().uptimeNanoseconds
             self.captureOneRawFrame(tickID: self.captureTickID)
+            self.applyFocusIfNeeded()
         }
         timer.resume()
         captureTimer = timer

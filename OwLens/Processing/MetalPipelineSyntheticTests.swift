@@ -716,11 +716,11 @@ extension MetalPipeline {
             return pb
         }
         func snapshot(_ pipe: MetalPipeline, _ raw: CVPixelBuffer, _ w: Int, _ h: Int,
-                      binned: Bool, flip: Bool, clipping: Bool, readback: Bool, expectFusion: Bool) -> (Double, Data?)? {
+                      binned: Bool, flip: Bool, clipping: Bool, readback: Bool, expectFusion: Bool, compact: Bool = false, planesOnly: Bool = false) -> (Double, Data?)? {
             let sem = DispatchSemaphore(value: 0)
             var result: (LogFrameTexture?, CVPixelBuffer?) = (nil, nil)
             pipe.process(raw, encodeWidth: w, encodeHeight: h, encodeAsBGRA: true,
-                         flip180: flip, preferBinnedRAW: binned, preserveClipping: clipping) { frame, pb in
+                         flip180: flip, preferBinnedRAW: binned, preserveClipping: clipping, compactMonitor: compact) { frame, pb in
                 result = (frame, pb)
                 sem.signal()
             }
@@ -737,7 +737,7 @@ extension MetalPipeline {
             guard CVPixelBufferGetPixelFormatType(pb) == expectedFormat,
                   CVPixelBufferGetWidth(pb) == w, CVPixelBufferGetHeight(pb) == h,
                   log.texture.pixelFormat == .rgba16Float,
-                  log.texture.width == w, log.texture.height == h else {
+                  log.texture.width == (compact ? w / 2 : w), log.texture.height == (compact ? h / 2 : h) else {
                 print("[FusedPacking] FAIL unexpected output format or dimensions")
                 return nil
             }
@@ -771,6 +771,7 @@ extension MetalPipeline {
             } else { CVPixelBufferUnlockBaseAddress(pb, .readOnly); return nil }
             CVPixelBufferUnlockBaseAddress(pb, .readOnly)
 
+            if planesOnly { return (ms, data) }
             let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
             desc.storageMode = .shared
             guard let staging = pipe.device.makeTexture(descriptor: desc), let cb = pipe.commandQueue.makeCommandBuffer(),
@@ -886,6 +887,23 @@ extension MetalPipeline {
         // Run separately so a backend-specific fusion failure cannot mask crop errors.
         for curve in [LogCurveType.sLog3Cine, .appleLog2] {
             guard let full = input(4032, 3024) else { return false }
+            for is422 in [false, true] {
+                for pipe in [reference, self] {
+                    guard configure(pipe, curve: curve, pattern: 0, zoom: 1, denoise: 1,
+                                    gain: true, is422: is422) else { return false }
+                }
+                for flip in [false, true] {
+                    guard let baseline = snapshot(reference, full, 4032, 3024, binned: false, flip: flip,
+                        clipping: true, readback: true, expectFusion: false, planesOnly: true)?.1,
+                          let native = snapshot(self, full, 4032, 3024, binned: false, flip: flip,
+                        clipping: true, readback: true, expectFusion: true, compact: true, planesOnly: true)?.1,
+                          baseline.count == 4032 * 3024 * (is422 ? 4 : 3), native == baseline else {
+                        print("[Native] FAIL packed parity", is422 ? "422" : "420", curve, flip)
+                        return false
+                    }
+                    print("[Native] PASS packed parity", is422 ? "422" : "420", curve, flip)
+                }
+            }
             let w = 2016, h = 1512
             benchmarkEnableFusedLogPacking = false
             // Exercise every CFA with both gain-map and defect correction states.
@@ -1284,8 +1302,8 @@ extension MetalPipeline {
 
     /// Exercise the real crop and display shaders with clipped edge pixels,
     /// a binned RAW source, flip180, and recoverable LOG highlights.
-    func runClippingOverlayRegression() -> Bool {
-        guard let library = device.makeDefaultLibrary(),
+    func runClippingOverlayRegression(testLibrary: MTLLibrary? = nil) -> Bool {
+        guard let library = testLibrary ?? device.makeDefaultLibrary(),
               let cropFunction = library.makeFunction(name: "cropAndEncodeLog"),
               let cropPipeline = try? device.makeComputePipelineState(function: cropFunction),
               let vertex = library.makeFunction(name: "fullscreenVertex"),
@@ -1361,7 +1379,7 @@ extension MetalPipeline {
             var falseColor: Int32 = 0
             var magnification: Float = 1
         }
-        func render(lut: Bool, flip: Bool) -> [UInt8]? {
+        func render(lut: Bool, flip: Bool, peaking: Bool = false) -> [UInt8]? {
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = renderTarget
             pass.colorAttachments[0].loadAction = .clear
@@ -1369,6 +1387,10 @@ extension MetalPipeline {
             guard let cb = commandQueue.makeCommandBuffer(), let enc = cb.makeRenderCommandEncoder(descriptor: pass) else { return nil }
             var uniforms = TestDisplayUniforms(offset: SIMD2(0, 0), size: SIMD2(4, 4),
                                                lut: lut ? 1 : 0, flip: flip ? 1 : 0)
+            if peaking {
+                uniforms.clipping = 0
+                uniforms.peaking = 1
+            }
             enc.setRenderPipelineState(renderPipeline)
             enc.setFragmentTexture(source, index: 0)
             enc.setFragmentBytes(&uniforms, length: MemoryLayout<TestDisplayUniforms>.stride, index: 0)
@@ -1382,6 +1404,34 @@ extension MetalPipeline {
                 renderTarget.getBytes($0.baseAddress!, bytesPerRow: 4 * 4, from: MTLRegionMake2D(0, 0, 4, 4), mipmapLevel: 0)
             }
             return result
+        }
+        // The 8x8 source is reduced to 4x4. Compare the same contrast
+        // concentrated on a sharp boundary and spread over a gradual ramp.
+        func peakMask(_ sample: (Int, Int) -> Float) -> [Int]? {
+            var data = [UInt16]()
+            for y in 0..<8 {
+                for x in 0..<8 {
+                    let luma = Float16(sample(x, y)).bitPattern
+                    data.append(contentsOf: [luma, luma, luma, Float16(1).bitPattern])
+                }
+            }
+            data.withUnsafeBytes {
+                source.replace(region: MTLRegionMake2D(0, 0, 8, 8), mipmapLevel: 0,
+                               withBytes: $0.baseAddress!, bytesPerRow: 8 * 8)
+            }
+            guard let pixels = render(lut: false, flip: false, peaking: true) else { return nil }
+            return (0..<16).filter { pixels[4 * $0 + 3] > 16 }
+        }
+        guard peakMask({ x, y in x == 3 && y == 3 ? 0.9 : 0.14 }) == [],
+              peakMask({ x, _ in 0.2 + Float(x) * 0.05 }) == [],
+              peakMask({ x, _ in x < 3 ? 0.2 : 0.234 }) == [1, 5, 9, 13],
+              let thinLine = peakMask({ x, _ in x == 3 ? 0.55 : 0.2 }),
+              [2, 6, 10, 14].allSatisfy(thinLine.contains),
+              peakMask({ x, _ in x < 3 ? 0.2 : 0.55 }) == [1, 5, 9, 13],
+              peakMask({ x, _ in x < 4 ? 0.2 : 0.55 }) == [1, 2, 5, 6, 9, 10, 13, 14],
+              peakMask({ _, y in y < 5 ? 0.55 : 0.2 }) == [8, 9, 10, 11] else {
+            print("Focus peaking overlay regression failed")
+            return false
         }
         let edgePixels = [(0, 0), (7, 0), (0, 7), (7, 7), (4, 0), (0, 4), (7, 4), (4, 7)]
         let edgeOutput = edgePixels.map { ($0.1 / 2) * 4 + $0.0 / 2 }

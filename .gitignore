@@ -42,3 +42,6 @@ Carthage/Build/
 .agents/
 *.ipa
 codebase_*.txt
+
+# Local diagnostics and distribution packages
+/artifacts/

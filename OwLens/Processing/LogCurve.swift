@@ -32,7 +32,7 @@ enum LogCurveType: Int, CaseIterable, Identifiable {
         switch self {
         case .linear: return "LINEAR"
         case .sLog3Cine: return "SLOG3"
-        case .appleLog2: return "APPLE LOG"
+        case .appleLog2: return "APPLE LOG 2"
         }
     }
 

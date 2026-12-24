@@ -247,3 +247,54 @@ A 12-request telephoto warm-up trial was interrupted by loss of foreground at 4.
 The two-slot repeat hit two expired retries and eight readiness deferrals with a 150.94 ms maximum release latency. A third slot removed sensor-busy ticks but increased readiness deferrals to 19 and expired retries to four. Every submitted request reached the writer in both trials. A held slot still fails the test.
 
 The strict dispatch timer variant delivered 1482/1484 frames in 61.833 seconds. It saw 12 readiness deferrals, two expired ticks and no writer or audio drops. Keep the regular timer. Further work should isolate extended sensor release times and photo output readiness under identical conditions.
+
+## LiDAR feasibility • iPhone 12 Pro
+- Physical wide and telephoto exposed 55 formats each, zero with depth. At photo preset and 24 fps both offered Bayer (1919379252). Merely adding depth output to those physical inputs produced no active depth connection or callbacks.
+- LiDAR virtual wide at photo preset reported Bayer and 23 depth callbacks (320×240) in one second. Explicitly selecting each of 35 depth-capable formats removed Bayer in this sweep.
+- MultiCam paired telephoto with a 640×480 LiDAR source at locked 24 fps. First sweep stopped running after a hardware budget overrun. Repeat sweep checked 30 tele formats. 11 exceeded hardware cost 1 and 19 ran with live depth, active photo connection and no Bayer format. No 4032×3024 tele MultiCam format was available.
+
+### 1× live A/B
+Isolated optimized test copy, benchmark flags enabled. Same 24 fps lock, 100 Mbps S-Log3 open gate, physical wide vs builtInLiDARDepthCamera with AVCaptureDepthDataOutput. Temporary reports removed after summarizing results. Files inspected before removal. Each run captured 4032×3024 Bayer, encoded 2016×1512 HEVC Main 10 (10-bit verified), zero unlocked requests and zero photo/finish errors. Depth counts cover startRecording through stop request and include setup. No focus pulls or depth-based focus estimation.
+
+| Run | Seconds | Unique frames | Held | Fresh fps | Mbps | Sensor slot p95 ms | Depth callbacks |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Wide 1 | 20.208 | 485 | 0 | 24.00 | 100.05 | 43.75 | 0 |
+| LiDAR 1 | 20.125 | 483 | 0 | 24.00 | 100.75 | 45.13 | 488 |
+| Wide 2 | 20.208 | 451 | 34 | 22.32 | 100.46 | 84.13 | 0 |
+| LiDAR 2 | 20.167 | 439 | 45 | 21.77 | 100.94 | 84.13 | 488 |
+
+Second pair had one writer drop each and 6 vs 10 exposure gaps. Same reported ISO 100.15, shutter 1/48, lens 1.0 and FoV 67.80°. Post-capture decode sampled every eighth luma pixel per axis, seconds 3–4. Mean luma 499.5 vs 436.1, temporal RMS delta 16.60 vs 3.74. Scene equivalence uncertain. Do not infer a LiDAR quality effect from these two clips.
+
+## Native 4K Open Gate • iPhone 12 Pro, A14
+
+Optimized test build with diagnostics enabled. Locked 24 fps, 180° shutter, ISO 100, S-Log3, 4032×3024 Bayer to 4032×3024 10-bit HEVC at a requested 150 Mbps. No external cooler. Existing thermal and storage stops remain. Counting distinct source frames from the writer and checking finalized media duration, dimensions, profile, A/V boundaries and capture counters. Reported freshness is based on source timestamps, not visual frame hashing.
+
+| Path | Lens | Seconds | Fresh frames | Held | Fresh fps | RAW errors |
+|---|---|---:|---:|---:|---:|---:|
+| Separate Log and packing | 1× | 20.17 | 479 | 5 | 23.75 | 4 |
+| Separate Log and packing | 2× | 20.08 | 480 | 2 | 23.90 | 0 |
+| Fused with full monitor | 1× | 20.17 | 484 | 0 | 24.00 | 0 |
+| Fused with full monitor | 2× | 20.12 | 476 | 7 | 23.65 | 0 |
+| Fused with full monitor, thermal stop | 1× | 10.00 | 239 | 1 | 23.90 | 0 |
+| Compact monitor | 2× | 61.54 | 1477 | 0 | 24.00 | 0 |
+| Compact monitor | 1× | 61.75 | 1482 | 0 | 24.00 | 0 |
+
+The initial sustained full-monitor attempt hit serious thermal state. Subsequent hot starts were blocked. Allowed idle cooling before the compact runs. Final wide and tele results at 149.86 and 149.95 Mbps had no exposure gaps, writer drops, audio drops or unlocks. End differences were under 0.03 ms. Final runs were separate, with one passing minute per lens. This does not establish unlimited take length, moving focus performance or all devices.
+
+The compact path packs full-size P010 and produces only the monitoring surface at 2016×1512. Offline Metal tests against the Build 67 reference matched all active P010 bytes for 4032×3024 S-Log3 and Apple Log 2 in both orientations. This validates pre-compression parity on the Mac, not lossless HEVC or every scene. The test movies were removed after checks. Use Tools/record-test.sh with -OwLensTestDefaults -OwLensTestNative -OwLensSustainedTest and optionally -OwLensTestTelephoto to repeat with a diagnostic build.
+
+### HEVC 10-bit 4:2:2 feasibility on iPhone 12 Pro
+
+Hardware-only VideoToolbox single-frame output confirmed Main42210 at 4032×3024, 3840×2160, 2688×2016, 2016×1512 and 1920×1080. ProRes 422 and HQ hardware session creation returned -12908. AVAssetWriter.canApply rejected the 422 compression settings at both open-gate sizes. Main10 controls passed.
+
+Passing compressed samples from VideoToolbox to AVAssetWriter with nil output settings succeeded. Generated four repeating patterns in 10-bit bi-planar buffers, 150 Mbps target, 24 fps timestamps, no frame reordering. Each MOV read back 120 samples in 5.0 seconds with zero timestamp mismatches. HEVC configuration showed profile 4, chroma 2 and 10/10 bits for 422, profile 2 and chroma 1 for 420. Throughput including finalization was 44.93 vs 47.08 fps at 4032×3024 and 94.38 vs 94.58 at 2016×1512 (422 vs 420). Local diagnostics in artifacts/chroma. Synthetic throughput excludes Bayer processing, preview, audio, sustained thermal load and real scene complexity. Verify chroma detail and Log tags on live output before enabling.
+
+### Chroma selector and native packing verification
+
+The signed Release compiled. Tools/offline-metal.sh passed all eight native comparisons on Mac. Both chroma layouts, both Log curves and both landscape orientations matched the two-pass reference byte for byte before compression. This does not measure live RAW cadence, compressed movie quality or A/V sync. The local iOS simulator runtime was unavailable.
+
+### Build 71 release checks
+
+The optimized Mac queue microbenchmark rotated a single NSObject reference 500,000 times per queue size. At depths 4, 256 and 1,024 the array took 7.72, 20.98 and 46.64 ms. The fixed ring took 4.89, 2.77 and 1.98 ms. These are single-run container measurements. They exclude capture, encoding and disk I/O. The queues reserve 1,280 optional reference slots combined and release packets as they drain.
+
+Eleven standalone XCTest cases passed including wraparound, packet release, focus, resolution and WB stability. Offline Metal passed 56 fused and 48 fallback comparisons plus eight native packing checks. The clean Release package contains the arm64 app, widget and Metal library. Live sustained 4:2:2 recording and sync remain unverified for this build.

@@ -181,6 +181,31 @@ final class ZoomMonitor: ObservableObject {
     }
 }
 
+/// Require consecutive stable colour ratios before showing green. This
+/// measures convergence only. It never delays the shutter or averages scenes.
+struct WhiteBalanceStability {
+    private var anchor: SIMD2<Float>?
+    private var since = 0.0
+    private var last = 0.0
+    private var lens = ""
+
+    mutating func settled(_ ratios: SIMD2<Float>, lensID: String, adjusting: Bool, now: Double) -> Bool {
+        guard !adjusting, ratios.x.isFinite, ratios.y.isFinite, ratios.x > 0, ratios.y > 0 else {
+            anchor = nil
+            return false
+        }
+        defer { last = now }
+        if let anchor, lens == lensID, now > last, now - last <= 0.6,
+           abs(ratios.x / anchor.x - 1) <= 0.01, abs(ratios.y / anchor.y - 1) <= 0.01 {
+            return now - since >= 0.3
+        }
+        anchor = ratios
+        lens = lensID
+        since = now
+        return false
+    }
+}
+
 /// Central view model — CaptureController → RawFrameBuffer → MetalPipeline → preview + VideoWriter.
 @MainActor
 final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegate {
@@ -225,7 +250,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     @Published var isSaving = false
     @Published var controlsLocked = false
     private var wasControlsLockedBeforeRecording = false
-    private var wasAutoFocusBeforeRecording = true
     private var wasAutoWBBeforeRecording = false
     @Published var thermalState: ProcessInfo.ThermalState = .nominal
     private var latestLandscapeOrientation: UIInterfaceOrientation?
@@ -241,6 +265,25 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             print("[CameraViewModel] Log curve switched to: \(selectedCurve.displayName)")
         }
     }
+    @Published private(set) var availableFormats: [RecordingFormat] = [.openGate, .hd169]
+    private var resolutionLensID: String?
+    private var resolutionSize = CGSize.zero
+
+    private func updateResolutionOptions(lensID: String, width: Int, height: Int, ultra: Bool) {
+        guard !isRecording, !isSaving, captureController.currentLensUniqueID == lensID else { return }
+        let size = CGSize(width: width, height: height)
+        if lensID != resolutionLensID || resolutionSize != size {
+            resolutionLensID = lensID
+            resolutionSize = size
+            availableFormats = RecordingFormat.available(width: width, height: height,
+                encodable: DeviceCapabilities.highResolutionFormats, lowLatencyUltraWide: ultra)
+        }
+        if !availableFormats.contains(selectedFormat), let fallback = availableFormats.first {
+            selectedFormat = fallback
+            showToast("Switched to " + fallback.detailLabel + " for this lens")
+        }
+    }
+
     @Published var selectedFormat: RecordingFormat = .openGate {
         didSet {
             guard !isRecording else { return }
@@ -248,7 +291,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             if selectedBitrate.rawValue > selectedFormat.maxBitratePreset.rawValue {
                 selectedBitrate = selectedFormat.suggestedBitratePreset
             }
-            if selectedFormat == .openGate && (selectedCodec == .proRes422 || selectedCodec == .proRes422HQ) {
+            if selectedFormat.requiresHEVC && (selectedCodec == .proRes422 || selectedCodec == .proRes422HQ) {
                 selectedCodec = .hevc
             }
             refreshIdleCapacity()
@@ -268,6 +311,10 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             refreshStatusLine()
         }
     }
+    @Published var preferHEVC422 = (UserDefaults.standard.object(forKey: "preferHEVC422") as? Bool)
+        ?? (ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 17, minorVersion: 4, patchVersion: 0)) && DeviceCapabilities.hardwareMachineIdentifier() == "iPhone13,3") {
+        didSet { UserDefaults.standard.set(preferHEVC422, forKey: "preferHEVC422") }
+    }
     @Published var selectedBitrate: BitratePreset = RecordingFormat.openGate.suggestedBitratePreset {
         didSet {
             guard !controlsLocked else { return }
@@ -278,7 +325,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     @Published var selectedCodec: VideoCodecOption = .hevc {
         didSet {
             guard !isRecording else { return }
-            if (selectedCodec == .proRes422 || selectedCodec == .proRes422HQ) && selectedFormat == .openGate {
+            if (selectedCodec == .proRes422 || selectedCodec == .proRes422HQ) && selectedFormat.requiresHEVC {
                 // ProRes hardware encoding is strictly supported for 16:9 on iOS
                 selectedFormat = .hd169
             }
@@ -418,6 +465,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     @Published var wbTint: Float = 0.0 {
         didSet {
             guard !isAutoWhiteBalanceEnabled, !controlsLocked else { return }
+            frozenWB = nil
             scheduleExposureUpdate()
         }
     }
@@ -481,9 +529,18 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     @Published private(set) var shutterValue: Float = 180
     @Published private(set) var wbKelvin: Float = 5600
 
+    private var frozenWB: (lens: String, gains: AVCaptureDevice.WhiteBalanceGains)?
+    private var wbStability = WhiteBalanceStability()
+    nonisolated private let wbRevision = OSAllocatedUnfairLock(initialState: UInt64(0))
+
     @Published var isAutoWhiteBalanceEnabled: Bool = false {
         didSet {
             guard oldValue != isAutoWhiteBalanceEnabled else { return }
+            wbStability = WhiteBalanceStability()
+            isAutoWhiteBalanceAdjusting = isAutoWhiteBalanceEnabled
+            if isAutoWhiteBalanceEnabled { frozenWB = nil }
+            // The lock path already supplies exact gains to hardware and Metal.
+            if frozenWB != nil { return }
             let enabled = isAutoWhiteBalanceEnabled
             configurePipeline { $0.isAutoWBEnabled = enabled }
             if !isAutoWhiteBalanceEnabled {
@@ -492,8 +549,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             if isCameraReady { applyManualExposureAndWB() }
         }
     }
-    /// Auto white balance locks by default when recording starts to prevent color drift.
-    @Published var isAutoWBLockEnabled: Bool = true
 
     @Published private(set) var isAutoWhiteBalanceAdjusting: Bool = false
 
@@ -504,23 +559,11 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     private var storageRefreshTimer: Timer?
 
 
-    // Focus properties
-    @Published var isFocusLocked: Bool = false
-    @Published var isAutoFocus: Bool = true {
-        didSet {
-            guard !controlsLocked else { return }
-            if isAutoFocus {
-                isFocusLocked = false
-            } else {
-                captureController.setManualFocus(lensPosition: focusLensPosition)
-            }
-        }
-    }
-    @Published var focusLensPosition: Float = 0.5 {
-        didSet {
-            guard !controlsLocked, !isAutoFocus else { return }
-            captureController.setManualFocus(lensPosition: focusLensPosition)
-        }
+    @Published private(set) var focusLensPosition = CaptureController.farthestFocus
+
+    var supportsManualFocus: Bool {
+        guard let device = captureController.activeDevice else { return false }
+        return CaptureController.supportsManualFocus(device)
     }
 
     // Exposure / WB control values
@@ -622,6 +665,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             guard !isAutoWhiteBalanceEnabled else { return }
             let v = wbStops[i]
             guard v != wbKelvin else { return }
+            frozenWB = nil
             wbKelvin = v
             guard !controlsLocked else { return }
             scheduleExposureUpdate()
@@ -771,7 +815,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     nonisolated(unsafe) private var latestAppleWideGamutMatrix: simd_float3x3?
     nonisolated(unsafe) private var matrixLensID: String?
     nonisolated private let processingLens = OSAllocatedUnfairLock(initialState: Optional<String>.none)
-    nonisolated private let sensorAspect = OSAllocatedUnfairLock(initialState: CGFloat(4.0 / 3.0))
     private var isConfiguringCamera = false
     private var needsCameraRebuild = false
     private var pendingMediaResetResume = false
@@ -1104,6 +1147,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     }
 
     private func handleAppInactive() {
+        stopFocusPull()
         persistConfiguration()
         isAppActive = false
 
@@ -1351,6 +1395,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     }
 
     func teardownCamera() {
+        stopFocusPull()
         suspendStandbyWork()
         if isRecording { stopRecording() }
 
@@ -1368,8 +1413,13 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         }
     }
 
+    var canPullFocus: Bool {
+        isRecording && !isSaving && isAppActive && isCameraReady &&
+            !isSwitchingLens && !isSwitchingMic && supportsManualFocus
+    }
+
     func togglePanel(_ panel: ControlPanel) {
-        if controlsLocked || isRecording || isSaving {
+        if (controlsLocked || isRecording || isSaving) && !(panel == .focus && canPullFocus) {
             activePanel = nil
             return
         }
@@ -1680,14 +1730,15 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         showToast(showScopes ? "Waveform & Histogram: ON" : "Scopes: OFF")
     }
 
-    func cycleFormat() {
-        guard !isRecording else { return }
-        let cases = RecordingFormat.allCases
-        if let idx = cases.firstIndex(of: selectedFormat) {
-            let next = cases[(idx + 1) % cases.count]
-            selectedFormat = next
-            showToast("Format: \(next.displayName)")
+    func selectResolution(_ format: RecordingFormat) {
+        guard !controlsLocked, !isRecording, !isSaving, !preparingCapture,
+              !isSwitchingLens, availableFormats.contains(format) else { return }
+        if selectedFormat != format {
+            // selectedFormat also handles codec compatibility.
+            selectedFormat = format
+            if format.width > 2016 { selectedBitrate = format.suggestedBitratePreset }
         }
+        activePanel = nil
     }
 
     func cycleFPS() {
@@ -1818,6 +1869,9 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
 
     private func applyLens() {
         guard !isSwitchingLens, let lens = selectedLens else { return }
+        stopFocusPull()
+        refocusPoint = nil
+        focusMarks.removeAll()
         isSwitchingLens = true
         processingLens.withLock { $0 = nil }
         lastFreshFrameAt.withLock { $0 = 0 }
@@ -1851,8 +1905,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
                 self.restoredZoom = nil
                 // Rollback can also reset hardware exposure and WB.
                 self.applyManualExposureAndWB()
-                if self.isAutoFocus { self.captureController.restoreContinuousAutoFocus() }
-                else { self.captureController.setManualFocus(lensPosition: self.focusLensPosition) }
                 self.schedulePreferenceSave()
             }
         }
@@ -1944,17 +1996,103 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         wbTint = max(-50.0, min(50.0, (wbTint + delta).rounded()))
     }
 
-    func chooseFocusMode(auto: Bool) {
-        guard !controlsLocked, !isRecording, !isSaving else { return }
-        isAutoFocus = auto
-        isFocusLocked = false
-        if auto { captureController.restoreContinuousAutoFocus() }
+    enum FocusMark: String, CaseIterable { case a = "A", b = "B" }
+    @Published private(set) var focusMarks: [FocusMark: Float] = [:]
+    @Published var pullSeconds = 3.0
+    @Published var pullCurve: FocusCurve = .cinematic
+    @Published private(set) var pullingTo: FocusMark?
+    @Published private(set) var refocusPoint: CGPoint?
+    private var pullTask: Task<Void, Never>?
+
+    var canAdjustFocus: Bool {
+        isCameraReady && isAppActive && supportsManualFocus && !isSwitchingLens &&
+        !isSaving && !preparingCapture && refocusPoint == nil &&
+        (isRecording ? canPullFocus : !controlsLocked)
+    }
+
+    func saveFocusMark(_ mark: FocusMark) {
+        guard canAdjustFocus, pullingTo == nil else { return }
+        focusMarks[mark] = focusLensPosition
+    }
+
+    func stopFocusPull() {
+        guard pullingTo != nil else { return }
+        pullTask?.cancel()
+        pullTask = nil
+        pullingTo = nil
+        if let position = captureController.cancelFocusPull() {
+            focusLensPosition = position
+        }
+    }
+
+    func pullFocus(to mark: FocusMark) {
+        guard canAdjustFocus, let target = focusMarks[mark] else { return }
+        stopFocusPull()
+        guard target != focusLensPosition else { return }
+        let move = FocusPull(from: focusLensPosition, to: target, start: CACurrentMediaTime(),
+                             duration: pullSeconds, curve: pullCurve)
+        pullingTo = mark
+        let recording = isRecording
+        captureController.startFocusPull(move)
+        // HUD refresh only. The camera queue drives preview and recording.
+        pullTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                guard self.canAdjustFocus, self.isRecording == recording else {
+                    self.stopFocusPull()
+                    return
+                }
+                let progress = self.captureController.pullProgress
+                if let position = progress.position { self.focusLensPosition = position }
+                if progress.finished {
+                    self.pullingTo = nil
+                    self.pullTask = nil
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(41))
+            }
+        }
+    }
+
+    func refocusOnce(_ point: CGPoint) {
+        guard canAdjustFocus, (0...1).contains(point.x),
+              (0...1).contains(point.y) else { return }
+        guard let camera = captureController.activeDevice,
+              camera.isFocusPointOfInterestSupported, camera.isFocusModeSupported(.autoFocus) else {
+            showToast("Point focus unavailable")
+            return
+        }
+        stopFocusPull()
+        let session = captureController.activeRecordingSessionID
+        let target = FocusGeometry.sensorPoint(point, sourceAspect: captureController.recordingSensorAspect,
+            outputAspect: selectedFormat.aspectRatio, zoom: zoomFactor, flipped: viewfinderOrientation == .landscapeLeft)
+        refocusPoint = point
+        captureController.refocusOnce(at: target) { [weak self] position, success in
+            Task { @MainActor in
+                guard let self, self.captureController.activeRecordingSessionID == session else { return }
+                self.refocusPoint = nil
+                if let position { self.focusLensPosition = position }
+                self.showToast(success ? "Focus locked" : "Refocus incomplete")
+            }
+        }
+    }
+
+    func adjustFocus(_ position: Float) {
+        guard position.isFinite, canAdjustFocus else { return }
+        stopFocusPull()
+        let target = min(1, max(0, position))
+        if isRecording {
+            guard canPullFocus else { return }
+            captureController.requestRecordingFocus(target)
+        } else {
+            guard !controlsLocked else { return }
+            captureController.setManualFocus(lensPosition: target)
+        }
+        focusLensPosition = target
     }
 
     func nudgeFocus(_ delta: Float) {
-        guard !controlsLocked else { return }
-        isAutoFocus = false
-        focusLensPosition = max(0.0, min(1.0, focusLensPosition + delta * 0.05))
+        adjustFocus(focusLensPosition + delta * 0.05)
     }
 
     // MARK: - Manual Controls (live when unlocked)
@@ -1978,10 +2116,11 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         selectedSaveDestination = .files
         filesFolderBookmark = nil
         selectedCodec = .hevc
-        selectedFormat = args.contains("-OwLensTestHD") ? .hd169 : .openGate
+        selectedFormat = args.contains("-OwLensTestNative") ? .gate4K :
+            (args.contains("-OwLensTestHD") ? .hd169 : .openGate)
         selectedCurve = args.contains("-OwLensTestAppleLog") ? .appleLog2 : .sLog3Cine
         selectedFPS = .fps24
-        selectedBitrate = .mbps100
+        selectedBitrate = selectedFormat.suggestedBitratePreset
         resetZoom()
         isoValue = min(isoRange.upperBound, max(isoRange.lowerBound, 100))
         shutterValue = 180
@@ -1999,6 +2138,8 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         let targetID = device.uniqueID
         let target = SendableBox(value: device)
 
+        let exact = frozenWB?.lens == targetID ? frozenWB?.gains : nil
+        let revision = wbRevision.withLock { $0 &+= 1; return $0 }
         // Preserve the order of exposure updates and discard work for an old lens.
         exposureControlQueue.async { [weak self] in
             guard let self, self.captureController.currentLensUniqueID == targetID else { return }
@@ -2007,13 +2148,17 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             do {
                 try device.lockForConfiguration()
 
+                guard self.wbRevision.withLock({ $0 == revision }) else {
+                    device.unlockForConfiguration()
+                    return
+                }
                 if autoWB {
                     if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
                         device.whiteBalanceMode = .continuousAutoWhiteBalance
                     }
                 } else {
                     let temperatureAndTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: kelvin, tint: tint)
-                    let wbGains = device.deviceWhiteBalanceGains(for: temperatureAndTint)
+                    let wbGains = exact ?? device.deviceWhiteBalanceGains(for: temperatureAndTint)
                     let maxGain = device.maxWhiteBalanceGain
                     let r = wbGains.redGain.isNaN ? 1.0 : max(1.0, min(maxGain, wbGains.redGain))
                     let g = wbGains.greenGain.isNaN ? 1.0 : max(1.0, min(maxGain, wbGains.greenGain))
@@ -2042,7 +2187,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             let finalGains = explicitGains
             DispatchQueue.main.async { [weak self] in
                 guard let self, let activeDevice = self.captureController.activeDevice else { return }
-                guard activeDevice.uniqueID == targetID else { return }
+                guard activeDevice.uniqueID == targetID, self.wbRevision.withLock({ $0 == revision }) else { return }
                 self.updateWBParams(from: activeDevice, explicitGains: finalGains)
             }
         }
@@ -2052,14 +2197,15 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     /// ensuring that locking controls or starting recording prevents color drift.
     private func freezeAutoWhiteBalance(on device: AVCaptureDevice) {
         guard isAutoWhiteBalanceEnabled else { return }
+        wbRevision.withLock { $0 &+= 1 }
         let currentGains = device.deviceWhiteBalanceGains
         let clamped = clampWhiteBalanceGains(currentGains, for: device)
         let tempTint = device.temperatureAndTintValues(for: clamped)
         wbKelvin = max(2000, min(10000, tempTint.temperature))
         wbStopIndex = ExposureStops.nearestIndex(in: wbStops, to: wbKelvin)
         wbTint = max(-50.0, min(50.0, tempTint.tint))
+        frozenWB = (device.uniqueID, clamped)
         isAutoWhiteBalanceEnabled = false
-        isAutoWhiteBalanceAdjusting = false
         if device.isWhiteBalanceModeSupported(.locked) {
             device.setWhiteBalanceModeLocked(with: clamped)
         }
@@ -2095,53 +2241,16 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
 
     func unlockControls() {
         controlsLocked = false
-        isFocusLocked = false
         let curve = selectedCurve
         configurePipeline { $0.curveType = curve }
         refreshStatusLine()
         print("[CameraViewModel] Controls unlocked (curve=\(selectedCurve.displayName))")
     }
 
-    private func restoreAutoModesAfterRecording() {
+    private func restoreWhiteBalanceAfterRecording() {
         if wasAutoWBBeforeRecording {
             isAutoWhiteBalanceEnabled = true
         }
-        if wasAutoFocusBeforeRecording {
-            isAutoFocus = true
-            isFocusLocked = false
-            captureController.restoreContinuousAutoFocus()
-        }
-    }
-
-    var canTapToFocus: Bool {
-        guard isAppActive, isCameraReady, isAutoFocus, !controlsLocked,
-              !isRecording, !isSaving, !isSwitchingLens, !isSwitchingMic,
-              let device = captureController.activeDevice else { return false }
-        return device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.autoFocus)
-    }
-
-    func setFocusPoint(_ point: CGPoint, lock: Bool = true) {
-        guard canTapToFocus else { return }
-        if meteringMode == .spot {
-            captureController.setMeteringMode(.spot, at: point)
-        }
-        isAutoFocus = true
-        isFocusLocked = lock
-        captureController.setFocusPointOfInterest(point)
-        showToast("AF Locked")
-    }
-
-    /// Map the visible cropped frame back onto the camera's uncropped sensor.
-    func sensorFocusPoint(normalized point: CGPoint, orientation: UIInterfaceOrientation) -> CGPoint {
-        let flipped = orientation == .landscapeLeft
-        let x = flipped ? 1 - point.x : point.x
-        let y = flipped ? 1 - point.y : point.y
-        let sourceAspect = sensorAspect.withLock { $0 }
-        let outputAspect = selectedFormat.aspectRatio
-        let cropX = min(1, outputAspect / sourceAspect) / max(1, zoomFactor)
-        let cropY = min(1, sourceAspect / outputAspect) / max(1, zoomFactor)
-        return CGPoint(x: max(0, min(1, 0.5 + (x - 0.5) * cropX)),
-                       y: max(0, min(1, 0.5 + (y - 0.5) * cropY)))
     }
 
     private func clampWhiteBalanceGains(_ gains: AVCaptureDevice.WhiteBalanceGains, for device: AVCaptureDevice) -> AVCaptureDevice.WhiteBalanceGains {
@@ -2157,7 +2266,8 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     }
 
     private func updateWBParams(from device: AVCaptureDevice, explicitGains: AVCaptureDevice.WhiteBalanceGains? = nil) {
-        let gains = explicitGains ?? device.deviceWhiteBalanceGains
+        let exact = frozenWB?.lens == device.uniqueID ? frozenWB?.gains : nil
+        let gains = explicitGains ?? exact ?? device.deviceWhiteBalanceGains
         let g = max(gains.greenGain, 0.001)
         let enabled = isAutoWhiteBalanceEnabled
         let normalized = SIMD3<Float>(max(gains.redGain / g, 0.01), 1, max(gains.blueGain / g, 0.01))
@@ -2197,7 +2307,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         value.codec = selectedCodec.rawValue; value.bitrate = selectedBitrate.rawValue
         value.lensID = selectedLens?.uniqueID; value.zoom = Double(zoomFactor)
         value.iso = isoValue; value.shutter = shutterValue; value.kelvin = wbKelvin; value.tint = wbTint
-        value.autoWB = isAutoWhiteBalanceEnabled; value.autoFocus = isAutoFocus; value.manualFocus = focusLensPosition
+        value.autoWB = isAutoWhiteBalanceEnabled
         value.denoise = denoiseStrength; value.metering = meteringMode.rawValue
         value.grid = showGrid; value.level = showLevel; value.zebras = showClipping; value.peaking = showFocusPeaking
         value.scopes = showScopes; value.displayAssist = showDisplayLUT
@@ -2207,7 +2317,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         value.destination = selectedSaveDestination.rawValue; value.audioCodec = preferences.audioCodec
         // Auto-WB telemetry is not a user setting. Avoid rewriting defaults as the scene changes.
         if value.autoWB { value.kelvin = 5600; value.tint = 0 }
-        if value.autoFocus { value.manualFocus = 0.5 }
         value.validate()
         return value
     }
@@ -2239,7 +2348,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         isoValue = value.iso; shutterValue = value.shutter
         isAutoWhiteBalanceEnabled = value.autoWB
         wbKelvin = value.kelvin; wbTint = value.tint
-        isAutoFocus = value.autoFocus; isFocusLocked = false; focusLensPosition = value.manualFocus
         meteringMode = MeteringMode(rawValue: value.metering) ?? .matrix
         showGrid = value.grid; showLevel = value.level; showClipping = value.zebras; showFocusPeaking = value.peaking
         showScopes = value.scopes; showDisplayLUT = value.displayAssist
@@ -2254,8 +2362,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             setZoomFactor(CGFloat(value.lensID == nil || value.lensID == captureController.currentLensUniqueID ? value.zoom : 1))
             seedControlRanges()
             applyManualExposureAndWB()
-            if isAutoFocus { captureController.restoreContinuousAutoFocus() }
-            else { captureController.setManualFocus(lensPosition: focusLensPosition) }
         }
         schedulePreferenceSave()
     }
@@ -2402,10 +2508,18 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     func startRecording() async {
         guard !preparingCapture, !isRecording, !isSaving, isAppActive, isCameraReady,
               !isSwitchingLens, !isSwitchingMic else { return }
+        guard resolutionLensID == captureController.currentLensUniqueID,
+              resolutionLensID != nil, availableFormats.contains(selectedFormat) else {
+            showToast(availableFormats.isEmpty ? "No supported recording size on this lens" :
+                "Waiting for a supported RAW frame")
+            return
+        }
+        stopFocusPull()
+        refocusPoint = nil
         preparingCapture = true
         defer { preparingCapture = false }
 
-        // Finish preview callbacks before changing focus, WB or audio routing.
+        // Finish preview callbacks before changing WB or audio routing.
         // Keep the main thread free for AVFoundation delegate callbacks.
         let paced = usesPacedCapture
         if paced { captureController.setPreviewDraining(true) }
@@ -2472,7 +2586,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         let paceStartup = usesPacedCapture
         wasControlsLockedBeforeRecording = controlsLocked
         wasAutoWBBeforeRecording = isAutoWhiteBalanceEnabled
-        wasAutoFocusBeforeRecording = isAutoFocus
 
         persistConfiguration()
         if !controlsLocked {
@@ -2486,16 +2599,16 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         }
 
         // ProRes hardware encoding is strictly supported for standard 16:9 broadcast dimensions (1080p).
-        // If Open Gate (2016x1512) is active, safely use HEVC 10-bit so recording never fails.
+        // Keep ProRes confined to the tested HD writer configuration.
         var effectiveCodec = selectedCodec
-        if (effectiveCodec == .proRes422 || effectiveCodec == .proRes422HQ) && selectedFormat == .openGate {
-            print("[CameraViewModel] ProRes hardware encoding does not support Open Gate (2016x1512) — recording in HEVC 10-bit")
+        if (effectiveCodec == .proRes422 || effectiveCodec == .proRes422HQ) && selectedFormat.requiresHEVC {
+            print("[CameraViewModel] Selected format requires HEVC — recording in HEVC 10-bit")
             effectiveCodec = .hevc
         }
 
         updateProcessingDimensions()
         activeFPS = selectedFPS.rawValue
-        lockAutoModesForRecording()
+        lockCurrentWhiteBalance()
         recordingCurve = selectedCurve
         let curve = selectedCurve, strength = denoiseStrength
         configurePipeline {
@@ -2569,6 +2682,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
                 audioSourceFormat: audioSourceFormat,
                 curveType: selectedCurve,
                 codec: effectiveCodec,
+                prefer422: preferHEVC422,
                 orientation: recordOrientation
             )
             // VideoWriter may reject ProRes for this exact device/configuration and
@@ -2576,6 +2690,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             // lock-step with the writer; 4:2:2 frames fed to a 4:2:0 HEVC adaptor
             // otherwise fail with VideoToolbox's generic "cannot encode" error.
             let writerCodec = videoWriter.activeCodec
+            let use422 = writerCodec != .hevc || (preferHEVC422 && selectedCurve != .linear)
             recordingStorageURL = outputURL
             recordingStorageRate = StorageEstimator.estimatedBytesPerSecond(
                 format: selectedFormat, fps: selectedFPS, codec: writerCodec,
@@ -2590,7 +2705,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
                 #if DEBUG
                 $0.resetLivePackingCounts()
                 #endif
-                $0.use422Encoding = (writerCodec == .proRes422 || writerCodec == .proRes422HQ)
+                $0.use422Encoding = use422
                 $0.prewarm(width: width, height: height, curveType: curve, preferBinnedRAW: preferBinnedRAW)
             }
             frameIndex = 0
@@ -2609,7 +2724,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             lastRecordingProgressTime = CACurrentMediaTime()
             lastRecordedDuration = 0
             recordingClock.elapsed = "00:00"
-            activePanel = nil
+            if activePanel != .focus || !canPullFocus { activePanel = nil }
 
             recordingTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
                 Task { @MainActor in
@@ -2623,46 +2738,28 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             errorMessage = "Record failed: \(error.localizedDescription)"
             print("[CameraViewModel] Failed to start recording: \(error)")
             if !wasControlsLockedBeforeRecording { unlockControls() }
-            restoreAutoModesAfterRecording()
+            restoreWhiteBalanceAfterRecording()
             schedulePreferenceSave()
         }
     }
 
-    private func lockAutoModesForRecording() {
-        guard let device = captureController.activeDevice else { return }
+    func setAutoWBFromPanel(_ enabled: Bool) {
+        guard !controlsLocked, !isRecording else { return }
+        if !enabled, isAutoWhiteBalanceEnabled, captureController.activeDevice != nil {
+            lockCurrentWhiteBalance()
+        } else {
+            isAutoWhiteBalanceEnabled = enabled
+        }
+    }
 
-        // If white balance and focus are already locked (e.g. via lockControls()),
-        // skip locking hardware configuration to avoid stalling the capture pipeline.
-        let needsWB = isAutoWhiteBalanceEnabled
-        let needsFocus = isAutoFocus
-        guard needsWB || needsFocus else { return }
-
+    private func lockCurrentWhiteBalance() {
+        guard isAutoWhiteBalanceEnabled, let device = captureController.activeDevice else { return }
         do {
             try device.lockForConfiguration()
-
-            if needsWB {
-                freezeAutoWhiteBalance(on: device)
-            }
-
-            // Lock focus at current position without calling setFocusModeLocked with invalid lensPosition.
-            if needsFocus {
-                let pos = device.lensPosition
-                if pos >= 0.0 && pos <= 1.0 {
-                    focusLensPosition = pos
-                }
-                isAutoFocus = false
-                isFocusLocked = true
-                if device.isFocusModeSupported(.locked) {
-                    device.focusMode = .locked
-                }
-            }
-
+            freezeAutoWhiteBalance(on: device)
             device.unlockForConfiguration()
-            if needsWB {
-                updateWBParams(from: device)
-            }
         } catch {
-            print("[CameraViewModel] lockAutoModesForRecording failed: \(error)")
+            print("[CameraViewModel] lockCurrentWhiteBalance failed: \(error)")
         }
     }
 
@@ -2676,6 +2773,9 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         guard isRecording, !isSaving else { return }
 
 
+        stopFocusPull()
+        refocusPoint = nil
+        if activePanel == .focus { activePanel = nil }
         let energyReport = endRecordingEnergySample()
         zoomMonitor.isZoomFrozen = true
         isRecording = false
@@ -2687,6 +2787,10 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         statusText = "Saving…"
         let drainTail = isAppActive && usesPacedCapture
         captureController.setRecordingMode(false, drainTail: drainTail)
+        if let device = captureController.activeDevice, CaptureController.supportsManualFocus(device),
+           (0...1).contains(device.lensPosition) {
+            focusLensPosition = device.lensPosition
+        }
 
         saveBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "OwLens-FinalizeRecording") { [weak self] in
             Task { @MainActor [weak self] in
@@ -2801,7 +2905,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         recordingStartTime = nil
         releaseSaveBackgroundTime()
         if !wasControlsLockedBeforeRecording { unlockControls() }
-        restoreAutoModesAfterRecording()
+        restoreWhiteBalanceAfterRecording()
         refreshAudioSources()
         refreshIdleCapacity()
         schedulePreferenceSave()
@@ -2991,6 +3095,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             let formats = CMFormatDescriptionGetExtensions(format) as NSDictionary?
             let atoms = formats?[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] as? [String: Data]
             if let config = atoms?["hvcC"], config.count > 18 {
+                media["chromaFormatIDC"] = Int(config[config.startIndex + 16] & 3)
                 depth = 8 + Int(config[config.startIndex + 17] & 7)
                 if curve == .sLog3Cine {
                     let chromaDepth = 8 + Int(config[config.startIndex + 18] & 7)
@@ -3422,11 +3527,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         guard processingLens.withLock({ $0 == frameData.lensID }) else { return }
         let receivedAt = CACurrentMediaTime()
         lastFreshFrameAt.withLock { $0 = receivedAt }
-        let rawWidth = CVPixelBufferGetWidth(frameData.pixelBuffer)
-        let rawHeight = CVPixelBufferGetHeight(frameData.pixelBuffer)
-        if rawWidth > 0, rawHeight > 0 {
-            sensorAspect.withLock { $0 = CGFloat(rawWidth) / CGFloat(rawHeight) }
-        }
         let recordingID = processLock.withLock { isRecordingUnsafe ? activeRecordingSessionID : 0 }
         if recordingID != 0 && frameData.recordingSessionID != recordingID { return }
 
@@ -3565,7 +3665,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
             group.enter()
             pipeline.process(frameData.pixelBuffer, encodeWidth: w, encodeHeight: h, encodeAsBGRA: true,
                              slot: slot, flip180: flip180, preferBinnedRAW: frameData.isLowLatencyUltraWide,
-                             preserveClipping: preserveClipping) { [weak self] log, pixels in
+                             preserveClipping: preserveClipping, compactMonitor: true) { [weak self] log, pixels in
                 guard let self else { completion(); group.leave(); return }
                 let milliseconds = (CACurrentMediaTime() - submittedAt) * 1000
                 self.completeRecordedFrame(sequence, pixels: pixels, timestamp: frameData.timestamp,
@@ -3702,12 +3802,21 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         // Standby still needs automatic WB updates even with the HUD hidden.
         guard updateHUD, !(recording && hudHiddenState.withLock({ $0 })) else { return }
         let drops = frameBuffer.droppedCount
+        let width = CVPixelBufferGetWidth(frameData.pixelBuffer)
+        let height = CVPixelBufferGetHeight(frameData.pixelBuffer)
+        let lensID = frameData.lensID
+        let ultra = frameData.isLowLatencyUltraWide
         let kelvin = frameData.kelvin
         let tint = frameData.tint
         let gains = SendableBox(value: frameData.whiteBalanceGains)
         Task { @MainActor [weak self] in
             guard let self, self.isAppActive else { return }
-            self.syncLiveAutoValues(kelvin: kelvin, tint: tint, gains: gains.value)
+            if !recording {
+                self.updateResolutionOptions(lensID: lensID, width: width, height: height, ultra: ultra)
+            }
+            if self.captureController.currentLensUniqueID == lensID {
+                self.syncLiveAutoValues(kelvin: kelvin, tint: tint, gains: gains.value)
+            }
             guard !self.isHUDHidden else { return }
             if self.droppedFrames != drops { self.droppedFrames = drops }
         }
@@ -3775,7 +3884,10 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
                     wbTint = clampedTint
                 }
             }
-            let isAdj = device.isAdjustingWhiteBalance
+            let g = gains ?? device.deviceWhiteBalanceGains
+            let ratios = SIMD2(g.redGain / g.greenGain, g.blueGain / g.greenGain)
+            let isAdj = !wbStability.settled(ratios, lensID: device.uniqueID,
+                                            adjusting: device.isAdjustingWhiteBalance, now: CACurrentMediaTime())
             if isAutoWhiteBalanceAdjusting != isAdj {
                 isAutoWhiteBalanceAdjusting = isAdj
             }

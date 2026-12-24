@@ -158,10 +158,9 @@ final class MetalPipeline: @unchecked Sendable {
     private let logEncodeThreads: MTLSize
     private let defectPixelThreads: MTLSize
     private let defectRegionThreads: MTLSize?
-    #if DEBUG
-    // Explicit DEBUG-only live camera opt-in, or override in the synthetic benchmark.
-    // Production capture always uses the verified two-pass path.
     private let fusedLogPackingPipeline: MTLComputePipelineState?
+    private let fusedPackingDisabledAfterError = OSAllocatedUnfairLock(initialState: false)
+    #if DEBUG
     var benchmarkEnableFusedLogPacking = ProcessInfo.processInfo.arguments.contains("-OwLensFusedLogPacking")
     // Two six-frame copy blocks per shader variant on the serial submission queue.
     private let interleave = ProcessInfo.processInfo.arguments.contains("-OwLensInterleave")
@@ -192,7 +191,6 @@ final class MetalPipeline: @unchecked Sendable {
         return sceneWidth == 4032 && sceneHeight == 3024 && width == 4032 && height == 3024
             && crop.rawBinScale == 1 && crop.startX == 0.5
     }
-    private let fusedPackingDisabledAfterError = OSAllocatedUnfairLock(initialState: false)
     var benchmarkHasFusedLogPacking: Bool { fusedLogPackingPipeline != nil }
     private(set) var benchmarkUsedFusedLogPacking = false
     var benchmarkThreadgroup: MTLSize?
@@ -292,7 +290,7 @@ final class MetalPipeline: @unchecked Sendable {
     /// Sensor noise reduction strength (0.0 = raw grain, 1.0 = clean calibrated denoising).
     var denoiseStrength: Float = 1.0
 
-    /// When true the recording output is encoded as 10-bit 4:2:2 (ProRes 422 / 422 HQ).
+    /// When true the recording output is encoded as 10-bit 4:2:2 (HEVC Main42210 or ProRes).
     /// When false the output is 10-bit 4:2:0 (HEVC) or 8-bit BGRA (Linear preview/debug).
     var use422Encoding: Bool = false
 
@@ -338,9 +336,9 @@ final class MetalPipeline: @unchecked Sendable {
 
             self.binPipeline = bin
             self.logEncodePipeline = logEncode
-            #if DEBUG
             self.fusedLogPackingPipeline = library.makeFunction(name: "cropAndPack420Experiment")
                 .flatMap { try? device.makeComputePipelineState(function: $0) }
+            #if DEBUG
             self.alignedCropPipeline = library.makeFunction(name: "cropAndEncodeLogAligned2xExperiment")
                 .flatMap { try? device.makeComputePipelineState(function: $0) }
             #endif
@@ -592,7 +590,8 @@ final class MetalPipeline: @unchecked Sendable {
                 _ = getOrCreateFusedTexture(width: workW, height: workH, slot: s)
             }
         }
-        _ = (0..<poolSlotCount).compactMap { _ in acquireLogTexture(width: width, height: height, curve: curveType) }
+        let divisor = width == 4032 && height == 3024 && curveType != .linear ? 2 : 1
+        _ = (0..<poolSlotCount).compactMap { _ in acquireLogTexture(width: width / divisor, height: height / divisor, curve: curveType) }
     }
 
     /// Attaches standard NCLC color primaries, matrix, and transfer function metadata to pixel buffers.
@@ -634,9 +633,9 @@ final class MetalPipeline: @unchecked Sendable {
 
     /// Encodes an RGB texture into a recording CVPixelBuffer.
     /// For Linear: encodes to 8-bit BGRA (`kCVPixelFormatType_32BGRA`).
-    /// For ProRes 422 / 422 HQ: true 10-bit Video Range BT.2020 YCbCr 4:2:2
+    /// For HEVC Main42210 or ProRes: true 10-bit Video Range BT.2020 YCbCr 4:2:2
     /// (`kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange`).
-    /// For HEVC Apple Log 2 / S-Log3: true 10-bit Video Range BT.2020 YCbCr 4:2:0
+    /// For HEVC Main10: true 10-bit Video Range BT.2020 YCbCr 4:2:0
     /// (`kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange`) via direct Metal kernel dispatch.
     /// Returns the pixel buffer along with CVMetalTextures that must be retained until GPU completion.
     private func encodeOutputPixelBuffer(
@@ -811,30 +810,33 @@ final class MetalPipeline: @unchecked Sendable {
         }
     }
 
-    #if DEBUG
-    /// Opt-in 4:2:0 experiment. No GPU work is encoded until every output binding is valid.
+    /// Combined Main10 conversion for full-resolution recording. No GPU work is encoded until every output binding is valid.
     /// A nil result leaves the caller free to use the original two-pass path.
     private func tryFusedLogPacking(
-        scene: MTLTexture, log: MTLTexture, fullRaw: MTLTexture,
+        scene: MTLTexture, log: MTLTexture, fullRaw: MTLTexture, width: Int, height: Int,
         crop: CropParams, curve: LogCurveType, cb: MTLCommandBuffer
     ) -> (CVPixelBuffer, [Any])? {
-        let width = log.width, height = log.height
-        guard benchmarkEnableFusedLogPacking || ((combinedExperiment || interleaveCandidate) && Self.selectiveFusionEligible(machine: DeviceCapabilities.hardwareMachineIdentifier(), sceneWidth: scene.width, sceneHeight: scene.height, width: width, height: height, crop: crop, curve: curve, is422: use422Encoding)),
+        var enabled = log.width * 2 == width && log.height * 2 == height
+        #if DEBUG
+        enabled = enabled || benchmarkEnableFusedLogPacking || ((combinedExperiment || interleaveCandidate) && Self.selectiveFusionEligible(machine: DeviceCapabilities.hardwareMachineIdentifier(), sceneWidth: scene.width, sceneHeight: scene.height, width: width, height: height, crop: crop, curve: curve, is422: use422Encoding))
+        #endif
+        let uvHeight = use422Encoding ? height : height / 2
+        guard enabled,
               !fusedPackingDisabledAfterError.withLock({ $0 }),
-              !use422Encoding, curve != .linear,
+              (!use422Encoding || log.width * 2 == width), curve != .linear,
               width > 0, height > 0, width % 2 == 0, height % 2 == 0,
               let pipeline = fusedLogPackingPipeline,
               let pb = getOrCreatePixelBuffer(width: width, height: height,
-                  format: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
+                  format: use422Encoding ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
               CVPixelBufferGetPlaneCount(pb) == 2,
               CVPixelBufferGetWidthOfPlane(pb, 0) == width,
               CVPixelBufferGetHeightOfPlane(pb, 0) == height,
               CVPixelBufferGetWidthOfPlane(pb, 1) == width / 2,
-              CVPixelBufferGetHeightOfPlane(pb, 1) == height / 2 else { return nil }
+              CVPixelBufferGetHeightOfPlane(pb, 1) == uvHeight else { return nil }
 
         func encode(y: MTLTexture, uv: MTLTexture) -> Bool {
             guard y.width == width, y.height == height,
-                  uv.width == width / 2, uv.height == height / 2,
+                  uv.width == width / 2, uv.height == uvHeight,
                   let enc = cb.makeComputeCommandEncoder() else { return false }
             enc.setComputePipelineState(pipeline)
             enc.setTexture(scene, index: 0)
@@ -851,21 +853,25 @@ final class MetalPipeline: @unchecked Sendable {
             var tile = pipeline.maxTotalThreadsPerThreadgroup >= 64
                 ? MTLSize(width: 8, height: 8, depth: 1)
                 : Self.computeThreadsPerGroup(for: pipeline)
+            #if DEBUG
             if let candidate = benchmarkFusedThreadgroup, candidate.width > 0, candidate.height > 0,
                candidate.depth == 1, candidate.width * candidate.height <= pipeline.maxTotalThreadsPerThreadgroup {
                 tile = candidate
             }
+            #endif
             dispatch(enc, width: width / 2, height: height / 2, threadsPerGroup: tile)
             enc.endEncoding()
             Self.attachColorMetadata(to: pb, curveType: curve)
+            #if DEBUG
             benchmarkUsedFusedLogPacking = true
+            #endif
             return true
         }
 
         if let unmanaged = CVPixelBufferGetIOSurface(pb) {
             let ioSurface = unmanaged.takeUnretainedValue()
             let descY = Self.surfaceDescriptor(&yDescriptor, .r16Unorm, width, height, .shaderWrite)
-            let descUV = Self.surfaceDescriptor(&uvDescriptor, .rg16Unorm, width / 2, height / 2, .shaderWrite)
+            let descUV = Self.surfaceDescriptor(&uvDescriptor, .rg16Unorm, width / 2, uvHeight, .shaderWrite)
             if let y = device.makeTexture(descriptor: descY, iosurface: ioSurface, plane: 0),
                let uv = device.makeTexture(descriptor: descUV, iosurface: ioSurface, plane: 1),
                encode(y: y, uv: uv) {
@@ -878,7 +884,7 @@ final class MetalPipeline: @unchecked Sendable {
         let statusY = CVMetalTextureCacheCreateTextureFromImage(
             nil, cache, pb, nil, .r16Unorm, width, height, 0, &cvY)
         let statusUV = CVMetalTextureCacheCreateTextureFromImage(
-            nil, cache, pb, nil, .rg16Unorm, width / 2, height / 2, 1, &cvUV)
+            nil, cache, pb, nil, .rg16Unorm, width / 2, uvHeight, 1, &cvUV)
         guard statusY == kCVReturnSuccess, statusUV == kCVReturnSuccess,
               let yWrapper = cvY, let uvWrapper = cvUV,
               let y = CVMetalTextureGetTexture(yWrapper),
@@ -886,7 +892,7 @@ final class MetalPipeline: @unchecked Sendable {
               encode(y: y, uv: uv) else { return nil }
         return (pb, [yWrapper, uvWrapper])
     }
-    #endif
+
 
     // MARK: - Main process (single-pass fused pipeline)
 
@@ -898,6 +904,7 @@ final class MetalPipeline: @unchecked Sendable {
                  flip180: Bool = false,
                  preferBinnedRAW: Bool = false,
                  preserveClipping: Bool = false,
+                 compactMonitor: Bool = false,
                  completion: @escaping (LogFrameTexture?, CVPixelBuffer?) -> Void) {
         #if DEBUG
         let t0 = CACurrentMediaTime()
@@ -1025,9 +1032,7 @@ final class MetalPipeline: @unchecked Sendable {
             bayerIn = correctedBayerPass
         }
 
-        guard let logFrame = acquireLogTexture(width: encodeWidth, height: encodeHeight, curve: frameCurve) else {
-            completion(nil, nil); return
-        }
+
         var params = FusedParams(
             bayerPattern: bayerPattern, blackLevel: blackLevel,
             whiteLevel: max(whiteLevel, blackLevel + 1e-6), curveType: Int32(frameCurve.rawValue),
@@ -1061,15 +1066,28 @@ final class MetalPipeline: @unchecked Sendable {
 
         var outputPB: CVPixelBuffer?
         var retainedCVTextures: [Any] = []
-        #if DEBUG
+        // Only the monitor is reduced. All four independent log samples
+        // feed the full-resolution P010 encoder planes before preview averaging.
+        let compact = compactMonitor && encodeAsBGRA &&
+            frameCurve != .linear && encodeWidth == 4032 && encodeHeight == 3024
+        let divisor = compact ? 2 : 1
+        guard let monitor = acquireLogTexture(width: encodeWidth / divisor, height: encodeHeight / divisor, curve: frameCurve) else {
+            completion(nil, nil); return
+        }
+        let logFrame: LogFrameTexture
         if encodeAsBGRA,
-           let fused = tryFusedLogPacking(scene: fusedOut, log: logFrame.texture,
-               fullRaw: fullBayer, crop: crop, curve: frameCurve, cb: commandBuffer) {
+           let fused = tryFusedLogPacking(scene: fusedOut, log: monitor.texture,
+               fullRaw: fullBayer, width: encodeWidth, height: encodeHeight, crop: crop, curve: frameCurve, cb: commandBuffer) {
+            logFrame = monitor
             outputPB = fused.0
             retainedCVTextures = fused.1
-        }
-        #endif
-        if outputPB == nil {
+        } else {
+            if compact {
+                guard let full = acquireLogTexture(width: encodeWidth, height: encodeHeight, curve: frameCurve) else {
+                    completion(nil, nil); return
+                }
+                logFrame = full
+            } else { logFrame = monitor }
             guard let logEncoder = commandBuffer.makeComputeCommandEncoder() else {
                 completion(nil, nil); return
             }
@@ -1120,6 +1138,8 @@ final class MetalPipeline: @unchecked Sendable {
         let compareStages = interleave
         let usedAligned = benchmarkUsedAlignedCrop
         let usedFusedPackingInFrame = benchmarkUsedFusedLogPacking
+        #else
+        let usedFusedPackingInFrame = compact && logFrame.texture.width != encodeWidth
         #endif
         commandBuffer.addCompletedHandler { [weak self] cb in
             defer {
@@ -1150,12 +1170,10 @@ final class MetalPipeline: @unchecked Sendable {
             if let error = cb.error {
                 print("[MetalPipeline] ERROR: Command buffer failed: \(error.localizedDescription)")
             }
-            #if DEBUG
             if usedFusedPackingInFrame, cb.status != .completed {
                 self?.fusedPackingDisabledAfterError.withLock { $0 = true }
                 print("[MetalPipeline] Experimental fused packing disabled after GPU failure")
             }
-            #endif
             if cb.status == .completed {
                 completionBox.value(logFrame, outputPBBox.value)
             } else {

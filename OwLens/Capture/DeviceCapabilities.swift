@@ -240,7 +240,7 @@ enum DNGGainMapParser {
         let ifd0 = readUInt32(data, offset: 4, littleEndian: littleEndian)
         guard ifd0 > 0 else { return nil }
 
-        var queue: [UInt32] = [ifd0]
+        var queue: ArraySlice<UInt32> = [ifd0]
         var visited = Set<UInt32>()
         var radialFallback: DNGGainMap?
 
@@ -813,6 +813,26 @@ struct DeviceCapabilities: Sendable {
 
     /// Multi-line log blob for tester reports.
     let diagnosticSummary: String
+
+    // Prepared once per process, before recording. Capability is separate
+    // from sustained throughput, which also depends on the lens and heat.
+    static let highResolutionFormats: Set<RecordingFormat> = {
+        Set(RecordingFormat.allCases.filter { format in
+            guard format.width > 2016, #available(iOS 17.4, *) else { return false }
+            var session: VTCompressionSession?
+            let status = VTCompressionSessionCreate(
+                allocator: nil, width: Int32(format.width), height: Int32(format.height),
+                codecType: kCMVideoCodecType_HEVC,
+                encoderSpecification: [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true] as CFDictionary,
+                imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange] as CFDictionary,
+                compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &session)
+            guard status == noErr, let session else { return false }
+            defer { VTCompressionSessionInvalidate(session) }
+            return VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
+                                        value: kVTProfileLevel_HEVC_Main10_AutoLevel) == noErr
+                && VTCompressionSessionPrepareToEncodeFrames(session) == noErr
+        })
+    }()
 
     // MARK: - Probe
 

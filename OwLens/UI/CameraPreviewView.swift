@@ -101,10 +101,18 @@ struct CameraPreviewView: UIViewRepresentable {
     var peakingColor: String = "Green"
     var peakingSensitivity: String = "Medium"
     var focusMagnification: Bool = false
+    var onFocusHold: ((CGPoint) -> Void)?
 
     func makeUIView(context: Context) -> MTKView {
         let mtkView = MTKView(frame: .zero, device: metalPipeline.device)
         mtkView.delegate = context.coordinator
+        let hold = UILongPressGestureRecognizer(target: context.coordinator,
+                                                action: #selector(Coordinator.focusHeld(_:)))
+        hold.minimumPressDuration = 0.4
+        hold.allowableMovement = 14
+        hold.isEnabled = onFocusHold != nil
+        mtkView.addGestureRecognizer(hold)
+        context.coordinator.focusHold = hold
         mtkView.framebufferOnly = true
         mtkView.colorPixelFormat = .bgra8Unorm
         // Drive rendering directly from incoming processed frames (setNeedsDisplay)
@@ -143,6 +151,8 @@ struct CameraPreviewView: UIViewRepresentable {
             previewFeed.register(view: uiView, coordinator: context.coordinator)
         }
         let coordinator = context.coordinator
+        coordinator.onFocusHold = onFocusHold
+        coordinator.focusHold?.isEnabled = onFocusHold != nil
         let settings = RenderSettings(
             showClipping: showClipping,
             showFocusPeaking: showFocusPeaking,
@@ -218,6 +228,14 @@ struct CameraPreviewView: UIViewRepresentable {
 
     final class Coordinator: NSObject, MTKViewDelegate {
         let metalPipeline: MetalPipeline
+        weak var focusHold: UILongPressGestureRecognizer?
+        var onFocusHold: ((CGPoint) -> Void)?
+
+        @MainActor @objc func focusHeld(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, gesture.numberOfTouches == 1, let view = gesture.view else { return }
+            onFocusHold?(gesture.location(in: view))
+        }
+
         weak var previewFeed: PreviewFeed?
         var currentFrame: PreviewFeed.Frame? {
             didSet {

@@ -38,6 +38,22 @@ enum CaptureFrameRate: Double, CaseIterable, Identifiable {
 enum RecordingFormat: String, CaseIterable, Identifiable {
     case openGate = "openGate"
     case hd169 = "hd169"
+    case gate27
+    case uhd
+    case gate4K
+
+    var openAspect: Bool { self != .hd169 && self != .uhd }
+    var requiresHEVC: Bool { self != .hd169 }
+
+    // Only offer formats covered by the actual, unzoomed Bayer frame.
+    static func available(width: Int, height: Int, encodable: Set<RecordingFormat>,
+                          lowLatencyUltraWide: Bool) -> [RecordingFormat] {
+        allCases.filter { format in
+            guard width >= format.width, height >= format.height else { return false }
+            if format == .openGate || format == .hd169 { return true }
+            return !lowLatencyUltraWide && encodable.contains(format)
+        }
+    }
 
     var id: String { rawValue }
 
@@ -45,6 +61,9 @@ enum RecordingFormat: String, CaseIterable, Identifiable {
         switch self {
         case .openGate: return 2016
         case .hd169: return 1920
+        case .gate27: return 2688
+        case .uhd: return 3840
+        case .gate4K: return 4032
         }
     }
 
@@ -52,6 +71,9 @@ enum RecordingFormat: String, CaseIterable, Identifiable {
         switch self {
         case .openGate: return 1512
         case .hd169: return 1080
+        case .gate27: return 2016
+        case .uhd: return 2160
+        case .gate4K: return 3024
         }
     }
 
@@ -63,6 +85,9 @@ enum RecordingFormat: String, CaseIterable, Identifiable {
         switch self {
         case .openGate: return "OG"
         case .hd169: return "1080"
+        case .gate27: return "2.7K"
+        case .uhd: return "UHD"
+        case .gate4K: return "4K"
         }
     }
 
@@ -70,12 +95,15 @@ enum RecordingFormat: String, CaseIterable, Identifiable {
         switch self {
         case .openGate: return "Open Gate 4:3"
         case .hd169: return "1080p 16:9"
+        case .gate27: return "2.7K OG"
+        case .uhd: return "4K UHD"
+        case .gate4K: return "4K OG"
         }
     }
 
     var detailLabel: String { "\(width)×\(height)" }
 
-    var suggestedBitratePreset: BitratePreset { .mbps100 }
+    var suggestedBitratePreset: BitratePreset { width > 2016 ? .mbps150 : .mbps100 }
 
     var maxBitratePreset: BitratePreset {
         // 200Mbps exceeds HEVC realtime encoder limits on iPhone — cap all at 150Mbps.
@@ -192,14 +220,14 @@ enum StorageEstimator {
         case .proRes422:
             let baseRate: Double
             switch format {
-            case .openGate: baseRate = 156_000_000.0
+            case .openGate, .gate27, .uhd, .gate4K: baseRate = 156_000_000.0
             case .hd169: baseRate = 117_000_000.0
             }
             videoBps = baseRate * (fps.rawValue / 24.0)
         case .proRes422HQ:
             let baseRate: Double
             switch format {
-            case .openGate: baseRate = 235_000_000.0
+            case .openGate, .gate27, .uhd, .gate4K: baseRate = 235_000_000.0
             case .hd169: baseRate = 176_000_000.0
             }
             videoBps = baseRate * (fps.rawValue / 24.0)
@@ -286,8 +314,6 @@ struct CameraConfiguration: Codable, Equatable {
     var kelvin: Float = 5600
     var tint: Float = 0
     var autoWB = false
-    var autoFocus = true
-    var manualFocus: Float = 0.5
     var denoise: Float = 1
     var metering = MeteringMode.matrix.rawValue
     var grid = false
@@ -311,7 +337,7 @@ struct CameraConfiguration: Codable, Equatable {
     mutating func validate() {
         if !LogCurveType.uiCases.contains(where: { $0.rawValue == curve }) { curve = LogCurveType.sLog3Cine.rawValue }
         if RecordingFormat(rawValue: format) == nil { format = RecordingFormat.openGate.rawValue }
-        if VideoCodecOption(rawValue: codec) == nil || format == RecordingFormat.openGate.rawValue { codec = VideoCodecOption.hevc.rawValue }
+        if VideoCodecOption(rawValue: codec) == nil || RecordingFormat(rawValue: format)?.requiresHEVC == true { codec = VideoCodecOption.hevc.rawValue }
         if BitratePreset(rawValue: bitrate) == nil { bitrate = BitratePreset.mbps100.rawValue }
         if VideoSaveDestination(rawValue: destination) == nil { destination = VideoSaveDestination.photos.rawValue }
         if MeteringMode(rawValue: metering) == nil { metering = MeteringMode.matrix.rawValue }
@@ -321,7 +347,6 @@ struct CameraConfiguration: Codable, Equatable {
         shutter = shutter.isFinite ? min(360, max(1, shutter)) : 180
         kelvin = kelvin.isFinite ? min(10_000, max(2000, kelvin)) : 5600
         tint = tint.isFinite ? min(50, max(-50, tint)) : 0
-        manualFocus = manualFocus.isFinite ? min(1, max(0, manualFocus)) : 0.5
         denoise = denoise.isFinite ? min(1, max(0, denoise)) : 1
     }
 

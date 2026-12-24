@@ -12,6 +12,42 @@ enum AudioCodecOption: String, CaseIterable, Identifiable, Sendable {
     var displayName: String { self == .aac ? "AAC" : "PCM" }
 }
 
+/// Fixed-capacity FIFO. The writer lock serializes access. Pop releases the
+/// packet immediately without moving later packets during encoder stalls.
+struct AudioPacketQueue<Packet> {
+    private var slots: [Packet?]
+    private var head = 0
+    private(set) var count = 0
+
+    init(capacity: Int) {
+        precondition(capacity > 0)
+        slots = Array(repeating: nil, count: capacity)
+    }
+
+    var isFull: Bool { count == slots.count }
+    var first: Packet? { slots[head] }
+
+    mutating func append(_ packet: Packet) {
+        precondition(!isFull)
+        slots[(head + count) % slots.count] = packet
+        count += 1
+    }
+
+    @discardableResult
+    mutating func popFirst() -> Packet? {
+        guard count > 0 else { return nil }
+        let packet = slots[head]
+        slots[head] = nil
+        head = (head + 1) % slots.count
+        count -= 1
+        return packet
+    }
+
+    mutating func removeAll() {
+        while count > 0 { popFirst() }
+    }
+}
+
 /// AVAssetWriter — video + optional AAC or native PCM at a constant 24 fps.
 ///
 /// Capture often delivers fewer real RAW frames than target. We still write a
@@ -24,6 +60,7 @@ final class VideoWriter: @unchecked Sendable {
     private var metadataInput: AVAssetWriterInput?
     private var metadataFormatDesc: CMFormatDescription?
     let gyroRecorder = GyroMotionRecorder()
+    private var hevc422: HEVC422Encoder?
     private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var frameCount: Int64 = 0
     private var realFrameCount: Int64 = 0
@@ -39,14 +76,11 @@ final class VideoWriter: @unchecked Sendable {
     private var hasStartedSession = false
     private var hasStartedWriterTimeline = false
     private var lastPixelBuffer: CVPixelBuffer?
-    private var pendingAudioBuffers: [CMSampleBuffer] = []
-    // Cover the same recoverable interruption window as the video timeline,
-    // even when the input delivers very short PCM packets.
-    private let maxPendingAudioBuffers = 1024
+    // Bound both packet count and duration for short PCM packets.
+    private var pendingAudioBuffers = AudioPacketQueue<CMSampleBuffer>(capacity: 1024)
     private let maxPendingAudioSeconds = 3.0
-    private var prerollAudioBuffers: [CMSampleBuffer] = []
-    private let maxPrerollAudioBuffers = 256
-    private var curveType: LogCurveType = .sLog3Cine
+    private var prerollAudioBuffers = AudioPacketQueue<CMSampleBuffer>(capacity: 256)
+    private var timings: [CMSampleTimingInfo] = []
     /// The codec the writer actually accepted. This can differ from the requested
     /// codec when VideoToolbox declines ProRes and we fall back to HEVC.
     private(set) var activeCodec: VideoCodecOption = .hevc
@@ -150,6 +184,7 @@ final class VideoWriter: @unchecked Sendable {
         audioSourceFormat: CMFormatDescription? = nil,
         curveType: LogCurveType = .sLog3Cine,
         codec: VideoCodecOption = .hevc,
+        prefer422: Bool = false,
         orientation: UIInterfaceOrientation = .landscapeRight
     ) throws {
         lock.lock()
@@ -177,7 +212,6 @@ final class VideoWriter: @unchecked Sendable {
         self.width = width
         self.height = height
         self.captureClock = captureClock
-        self.curveType = curveType
 
         var videoSettings: [String: Any] = [
             AVVideoWidthKey: width,
@@ -229,17 +263,17 @@ final class VideoWriter: @unchecked Sendable {
         }
 
         var resolvedCodec = codec
-        var vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        let use422 = prefer422 && codec == .hevc && curveType != .linear
+        var vInput = AVAssetWriterInput(mediaType: .video, outputSettings: use422 ? nil : videoSettings)
+        let encoder = use422 ? try HEVC422Encoder(width: width, height: height, bitrate: bitrate, input: vInput) : nil
         vInput.expectsMediaDataInRealTime = true
         vInput.mediaTimeScale = CMTimeScale(fps * 1000)
         vInput.transform = .identity
 
-        // ProRes is intra-frame 10-bit 4:2:2. Feed it a true 10-bit 4:2:2 bi-planar buffer so
-        // Apple's encoder never has to upsample a 4:2:0 source. HEVC log stays 10-bit 4:2:0;
-        // Linear debug output remains 8-bit BGRA.
+        // Match the selected encoder directly to the Metal output planes.
         let isProRes = (resolvedCodec == .proRes422 || resolvedCodec == .proRes422HQ)
         var pixelFormatType: OSType
-        if isProRes {
+        if isProRes || use422 {
             pixelFormatType = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
         } else if curveType == .linear {
             pixelFormatType = kCVPixelFormatType_32BGRA
@@ -247,7 +281,7 @@ final class VideoWriter: @unchecked Sendable {
             pixelFormatType = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
         }
 
-        var adaptor = AVAssetWriterInputPixelBufferAdaptor(
+        var adaptor: AVAssetWriterInputPixelBufferAdaptor? = use422 ? nil : AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: vInput,
             sourcePixelBufferAttributes: [
                 kCVPixelBufferPixelFormatTypeKey as String: pixelFormatType,
@@ -376,6 +410,7 @@ final class VideoWriter: @unchecked Sendable {
         self.videoInput = vInput
         self.audioInput = aInput
         self.metadataInput = mInput
+        self.hevc422 = encoder
         self.pixelBufferAdaptor = adaptor
         self.frameCount = 0
         self.realFrameCount = 0
@@ -502,38 +537,33 @@ final class VideoWriter: @unchecked Sendable {
     private func drainPendingAudioBuffersLocked(trimFinalBuffer: Bool = false) {
         guard let input = audioInput, lastVideoPTS.isNumeric else { return }
         let videoEnd = CMTimeAdd(lastVideoPTS, frameDuration)
-        var drainedCount = 0
-        for buffer in pendingAudioBuffers {
+        while let buffer = pendingAudioBuffers.first {
             let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
             let end = Self.audioEndTime(buffer)
             guard end.isNumeric else {
                 audioDrops += 1
-                drainedCount += 1
+                pendingAudioBuffers.popFirst()
                 continue
             }
             if pts >= videoEnd { break }
             if end > videoEnd {
                 guard trimFinalBuffer, input.isReadyForMoreMediaData else { break }
                 if let trimmed = Self.trimAudioBuffer(buffer, end: videoEnd) {
-                    if appendAudioPacketLocked(trimmed, to: input) { drainedCount += 1 }
+                    if appendAudioPacketLocked(trimmed, to: input) { pendingAudioBuffers.popFirst() }
                 } else {
-                    drainedCount += 1
+                    pendingAudioBuffers.popFirst()
                 }
                 break
             }
             guard input.isReadyForMoreMediaData, appendAudioPacketLocked(buffer, to: input) else { break }
-            drainedCount += 1
-        }
-        if drainedCount > 0 {
-            pendingAudioBuffers.removeSubrange(0..<drainedCount)
+            pendingAudioBuffers.popFirst()
         }
     }
 
     private func drainPrerollAudioBuffersLocked() {
-        for buffer in prerollAudioBuffers {
+        while let buffer = prerollAudioBuffers.popFirst() {
             _ = enqueueRetimedAudioLocked(buffer)
         }
-        prerollAudioBuffers.removeAll()
     }
 
     private var lastDiskCheckTime: CFTimeInterval = 0
@@ -563,14 +593,28 @@ final class VideoWriter: @unchecked Sendable {
         return true
     }
 
-    /// Append a real camera frame. Fills any missing CFR slots by holding last frame.
+    private func submitVideoLocked(_ buffer: CVPixelBuffer, withPresentationTime pts: CMTime) -> Bool {
+        if let hevc422 {
+            guard hevc422.append(buffer, pts: pts) else {
+                if !didReportWriterFailure {
+                    didReportWriterFailure = true
+                    onWriterFailure?("HEVC 4:2:2 could not keep up. Try 4:2:0.")
+                }
+                return false
+            }
+            return true
+        }
+        return pixelBufferAdaptor?.append(buffer, withPresentationTime: pts) ?? false
+    }
+
+    /// Fill missing CFR slots by holding the previous frame.
     @discardableResult
     func appendFrame(pixelBuffer: CVPixelBuffer, captureTime: CMTime) -> Bool {
         lock.lock()
         defer { reportFailureLocked(); lock.unlock() }
 
         guard isRecording, !didReportWriterFailure, captureTime.isNumeric,
-              let adaptor = pixelBufferAdaptor,
+              pixelBufferAdaptor != nil || hevc422 != nil,
               let input = videoInput,
               hasSufficientDiskSpace() else {
             droppedFrames += 1
@@ -586,11 +630,8 @@ final class VideoWriter: @unchecked Sendable {
             return false
         }
 
-        // Color space & transfer characteristics are attached once at buffer creation by MetalPipeline.encodeOutputPixelBuffer.
-        if CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) == nil {
-            MetalPipeline.attachColorMetadata(to: pixelBuffer, curveType: curveType)
-        }
-
+        // Metal attaches the selected profile before submission. Log buffers
+        // intentionally omit standard primaries, so their absence is valid.
         if !hasStartedSession {
             // VideoToolbox initialization on Frame 0 can take 10-30ms.
             // Patient spin-wait (up to 150ms) ensures Frame 0 is NEVER dropped.
@@ -600,7 +641,7 @@ final class VideoWriter: @unchecked Sendable {
                 lock.unlock()
                 usleep(3000) // 3ms sleep outside lock
                 lock.lock()
-                guard isRecording, !didReportWriterFailure, videoInput === input, pixelBufferAdaptor === adaptor else {
+                guard isRecording, !didReportWriterFailure, videoInput === input else {
                     droppedFrames += 1
                     return false
                 }
@@ -618,7 +659,7 @@ final class VideoWriter: @unchecked Sendable {
                 hasStartedWriterTimeline = true
             }
             let firstPTS = CMTime(value: 0, timescale: frameDuration.timescale)
-            guard adaptor.append(pixelBuffer, withPresentationTime: firstPTS) else {
+            guard submitVideoLocked(pixelBuffer, withPresentationTime: firstPTS) else {
                 print("[VideoWriter] Failed to append Frame 0 to pixelBufferAdaptor: \(String(describing: assetWriter?.error))")
                 droppedFrames += 1
                 return false
@@ -682,7 +723,7 @@ final class VideoWriter: @unchecked Sendable {
             lock.unlock()
             usleep(2000) // 2ms sleep outside lock
             lock.lock()
-            guard isRecording, !didReportWriterFailure, videoInput === input, pixelBufferAdaptor === adaptor else {
+            guard isRecording, !didReportWriterFailure, videoInput === input else {
                 droppedFrames += 1
                 return false
             }
@@ -700,7 +741,7 @@ final class VideoWriter: @unchecked Sendable {
                     lock.unlock()
                     usleep(1500)
                     lock.lock()
-                    guard isRecording, !didReportWriterFailure, videoInput === input, pixelBufferAdaptor === adaptor else { return false }
+                    guard isRecording, !didReportWriterFailure, videoInput === input else { return false }
                     holdSpin += 1
                 }
                 guard input.isReadyForMoreMediaData else {
@@ -709,7 +750,7 @@ final class VideoWriter: @unchecked Sendable {
                 }
                 let holdPTS = CMTime(value: slotToFill, timescale: frameDuration.timescale)
                 let holdElapsed = Double(slotToFill) / targetFPS
-                if adaptor.append(hold, withPresentationTime: holdPTS) {
+                if submitVideoLocked(hold, withPresentationTime: holdPTS) {
                     lastVideoPTS = holdPTS
                     appendGyroMetadataLocked(elapsedSeconds: holdElapsed)
                     lastWrittenSlot = slotToFill
@@ -731,7 +772,7 @@ final class VideoWriter: @unchecked Sendable {
         let currentPTS = CMTime(value: targetSlot, timescale: frameDuration.timescale)
         let currentElapsed = Double(targetSlot) / targetFPS
 
-        if adaptor.append(pixelBuffer, withPresentationTime: currentPTS) {
+        if submitVideoLocked(pixelBuffer, withPresentationTime: currentPTS) {
             lastVideoPTS = currentPTS
             appendGyroMetadataLocked(elapsedSeconds: currentElapsed)
             lastWrittenSlot = targetSlot
@@ -824,8 +865,8 @@ final class VideoWriter: @unchecked Sendable {
         }
 
         if !hasStartedSession {
-            if prerollAudioBuffers.count == maxPrerollAudioBuffers {
-                prerollAudioBuffers.removeFirst()
+            if prerollAudioBuffers.isFull {
+                prerollAudioBuffers.popFirst()
             }
             prerollAudioBuffers.append(sampleBuffer)
             return true
@@ -872,8 +913,10 @@ final class VideoWriter: @unchecked Sendable {
         var count: CMItemCount = 0
         guard CMSampleBufferGetSampleTimingInfoArray(buffer, entryCount: 0, arrayToFill: nil,
                                                      entriesNeededOut: &count) == noErr, count > 0 else { audioDrops += 1; return false }
-        var timings = Array(repeating: CMSampleTimingInfo(duration: .invalid,
-                            presentationTimeStamp: .invalid, decodeTimeStamp: .invalid), count: count)
+        if timings.count != count {
+            timings = Array(repeating: CMSampleTimingInfo(duration: .invalid,
+                presentationTimeStamp: .invalid, decodeTimeStamp: .invalid), count: count)
+        }
         guard CMSampleBufferGetSampleTimingInfoArray(buffer, entryCount: count, arrayToFill: &timings,
                                                      entriesNeededOut: nil) == noErr else { audioDrops += 1; return false }
 
@@ -898,7 +941,7 @@ final class VideoWriter: @unchecked Sendable {
         guard end.isNumeric else { audioDrops += 1; return false }
         let firstPTS = pendingAudioBuffers.first.map { CMSampleBufferGetPresentationTimeStamp($0) }
             ?? CMSampleBufferGetPresentationTimeStamp(retimed)
-        guard pendingAudioBuffers.count < maxPendingAudioBuffers,
+        guard !pendingAudioBuffers.isFull,
               CMTimeSubtract(end, firstPTS).seconds <= maxPendingAudioSeconds else {
             audioDrops += 1
             if !didReportWriterFailure {
@@ -924,6 +967,9 @@ final class VideoWriter: @unchecked Sendable {
         isRecording = false
         isFinalizing = true
 
+        let videoComplete = hevc422?.drain() ?? true
+        hevc422 = nil
+
         // Tail freeze elimination:
         // Video track duration ends at lastVideoPTS + 1 nominal frame.
         // Drain pending audio buffers strictly up to videoEndTime and discard any trailing audio
@@ -947,11 +993,14 @@ final class VideoWriter: @unchecked Sendable {
                 if CACurrentMediaTime() >= deadline { break }
                 if pendingAudioBuffers.count == before { usleep(2000) }
             }
-            undrainedAudioPackets = pendingAudioBuffers.filter { CMSampleBufferGetPresentationTimeStamp($0) < videoEndTime }.count
+            while let packet = pendingAudioBuffers.popFirst() {
+                if CMSampleBufferGetPresentationTimeStamp(packet) < videoEndTime { undrainedAudioPackets += 1 }
+            }
             audioDrops += undrainedAudioPackets
         }
         pendingAudioBuffers.removeAll()
         prerollAudioBuffers.removeAll()
+        timings.removeAll()
 
         let url = assetWriter?.outputURL
         isRecording = false
@@ -972,7 +1021,9 @@ final class VideoWriter: @unchecked Sendable {
         let stalls = backpressureEvents
         let lostAudio = audioDrops
         let audioError: Error?
-        if selectedAudioCodec != nil && writtenAudioPackets == 0 {
+        if !videoComplete {
+            audioError = NSError(domain: "OwLens", code: 423, userInfo: [NSLocalizedDescriptionKey: "Incomplete HEVC 4:2:2 recording. Check the preserved movie in Files."])
+        } else if selectedAudioCodec != nil && writtenAudioPackets == 0 {
             audioError = NSError(domain: "OwLens", code: 118, userInfo: [NSLocalizedDescriptionKey: "No audio packets were written; recording preserved in Files"])
         } else if undrainedAudioPackets > 0 {
             audioError = NSError(domain: "OwLens", code: 119, userInfo: [NSLocalizedDescriptionKey: "Some audio could not be finalized; recording preserved in Files"])
@@ -1302,5 +1353,85 @@ final class VideoWriter: @unchecked Sendable {
         items.append(comment)
 
         return items
+    }
+}
+
+// AVAssetWriter rejects the Main42210 compression profile. Feed the MOV
+// muxer compressed samples at the same PTS as the regular CFR adaptor.
+private final class HEVC422Encoder: @unchecked Sendable {
+    private let session: VTCompressionSession
+    private let input: AVAssetWriterInput
+    private let slots = DispatchSemaphore(value: 5)
+    private let output = DispatchQueue(label: "OwLens.HEVC422.output", qos: .userInitiated)
+    private var written = 0
+    private var failed = false
+    private var submitted = 0
+
+    init(width: Int, height: Int, bitrate: Int, input: AVAssetWriterInput) throws {
+        self.input = input
+        let error = NSError(domain: "OwLens", code: 422, userInfo: [NSLocalizedDescriptionKey:
+            "Hardware HEVC 4:2:2 unavailable. Select 4:2:0 in Codec & Bitrate."])
+        let attributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]]
+        guard #available(iOS 17.4, *) else { throw error }
+        var result: VTCompressionSession?
+        guard VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height),
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true] as CFDictionary,
+            imageBufferAttributes: attributes as CFDictionary, compressedDataAllocator: nil,
+            outputCallback: nil, refcon: nil, compressionSessionOut: &result) == noErr,
+            let result else { throw error }
+        session = result
+        let properties: [String: Any] = [
+            kVTCompressionPropertyKey_ProfileLevel as String: kVTProfileLevel_HEVC_Main42210_AutoLevel,
+            kVTCompressionPropertyKey_AllowFrameReordering as String: false,
+            kVTCompressionPropertyKey_RealTime as String: true,
+            kVTCompressionPropertyKey_ExpectedFrameRate as String: 24,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval as String: 48,
+            kVTCompressionPropertyKey_AverageBitRate as String: bitrate,
+            kVTCompressionPropertyKey_YCbCrMatrix as String: kCVImageBufferYCbCrMatrix_ITU_R_2020]
+        guard VTSessionSetProperties(result, propertyDictionary: properties as CFDictionary) == noErr,
+              VTCompressionSessionPrepareToEncodeFrames(result) == noErr else { throw error }
+    }
+
+    deinit { VTCompressionSessionInvalidate(session) }
+
+    func append(_ buffer: CVPixelBuffer, pts: CMTime) -> Bool {
+        guard !output.sync(execute: { failed }),
+              slots.wait(timeout: .now() + 0.04) == .success else { return false }
+        let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer,
+            presentationTimeStamp: pts, duration: CMTime(value: 1, timescale: 24),
+            frameProperties: nil, infoFlagsOut: nil) { [weak self] status, _, sample in
+            guard let self else { return }
+            // Never take the recorder lock here. Finish drains while holding it.
+            self.output.sync {
+                defer { self.slots.signal() }
+                guard !self.failed, status == noErr, let sample,
+                      sample.presentationTimeStamp == pts else { self.failed = true; return }
+                if self.written == 0 {
+                    let atoms = sample.formatDescription.flatMap {
+                        CMFormatDescriptionGetExtension($0, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms)
+                    } as? [String: Data]
+                    guard let c = atoms?["hvcC"], c.count > 18, c[16] & 3 == 2,
+                          c[17] & 7 == 2, c[18] & 7 == 2 else { self.failed = true; return }
+                }
+                let deadline = CACurrentMediaTime() + 0.15
+                while !self.input.isReadyForMoreMediaData && CACurrentMediaTime() < deadline { usleep(500) }
+                guard self.input.isReadyForMoreMediaData, self.input.append(sample) else {
+                    self.failed = true
+                    return
+                }
+                self.written += 1
+            }
+        }
+        guard status == noErr else { slots.signal(); return false }
+        submitted += 1
+        return true
+    }
+
+    func drain() -> Bool {
+        let status = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        return output.sync { status == noErr && !failed && written == submitted }
     }
 }

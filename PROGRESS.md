@@ -82,3 +82,91 @@ The original eleven-phase roadmap used different numbering. These checkpoints su
 
 - User explicitly requested removal of recording hold-to-focus and rollback to the stable build. Switched the active worktree to optimize/build70; app and project source exactly match v2.3.2 (70), release commit 4df6b6f. Experimental autofocus branch remains intact at f597117 for archival reference only. No recording focus hold, rack focus or Deep Focus code in the restored source.
 - Optimized signed Debug build succeeded; app version verified as 2.3.2 (70), signature verified and app installed over the existing app. No uninstall, media deletion, or new publication. Signed local backup: artifacts/build70-restored/OwLens.app. No new cadence benchmark performed; prior Build 70 hardware measurements remain the evidence for stable capture.
+
+## Manual recording focus
+
+- Started an isolated branch from stable Build 70. The existing Focus tile, drawer and slider each block recording. Enable only manual focus on supported lenses, leaving autofocus, RAW pacing and all other recording locks unchanged.
+- Added recording-only access to Focus, slider and step buttons. The existing AF lock supplies the starting position. Recording requests keep only the latest target, limit hardware movement to one outstanding command, and reset at stop. Added a regression test for coalescing, bounds and failed commands.
+- Unsigned iOS Release built successfully. Ran the exact focus queue model and regression test in a standalone macOS XCTest executable, one passed. No simulator runtime available. No phone install, recording, performance claims or GitHub changes. Next verify on-device lens motion and preview cadence if requested.
+- Release signing initially lacked a widget profile. Retrying with Xcode automatic provisioning.
+- Signed the manual-focus Release build and verified its signature for on-device testing.
+- Installed the manual-focus build over the existing iPhone app and verified its version. Recording and focus motion checks are reserved for the user.
+
+## Focus peaking
+- Manual recording focus worked in user testing. The existing preview compares a Sobel gradient against a single neighboring brightness sample. Test edge continuity and sharpness to reduce false marks, preserving the recorded signal.
+- Peaking now checks for a consistent edge on both sides and compares narrow versus wide contrast. Added real Metal overlay tests for a single bright dot, a soft ramp and two sharp edges. Running Mac checks and iOS compilation.
+- Initial Mac Metal and iOS builds passed. Added a second edge alignment test to ensure a sharp boundary between display pixels stays visible at half resolution. Adjusted sampling radius only for downscaled previews.
+- Final iOS Release build and Mac Metal suite passed, including sharp boundaries at both pixel alignments, dot and ramp rejection, clipping checks and 104 exact packing comparisons. Real scene readability and iPhone GPU cost remain untested. Built locally only.
+- Signed and verified the Release build containing the revised peaking shader and manual recording focus.
+- Installed the focus peaking update on the paired iPhone and verified the installed version. User will test the overlay personally.
+- First peaking revision was too sparse in user testing. Restored low-contrast contours and narrow strokes with adjacent-row support. Added two regression cases alongside dot and ramp rejection.
+- Signed iOS build passed. The Mac Metal suite detected the faint edge and thin line, rejected the dot and gradient, and passed all 104 packing comparisons.
+- Installed the revised peaking build for user comparison and verified the version. No camera capture or publication.
+
+## Manual-only focus
+- Removed the AF controls, tap gesture, reticle, recording mode changes and saved focus values. Default the camera and slider to 1.00. Preserve manual movement and peaking. Added legacy settings coverage.
+- Signed Release compiled. Both standalone macOS XCTest checks passed after including the audio settings dependency in the test harness. Legacy focus keys are ignored while ISO survives. Queued manual focus coalescing still passes.
+- Installed the manual-only build and verified the version. No camera capture or GitHub release. Physical startup focus and slider response remain for user verification.
+
+## Cinematic focus pulls
+- Plan session-local A/B marks, configurable duration and four easing choices. Reuse the coalesced manual focus path, maintain far startup and make recording-only long press the sole autofocus trigger. No automatic refocusing or capture timing changes.
+- Implemented elapsed-time focus sampling on recording ticks. A one-shot refocus clears the trajectory, waits for outstanding manual movement, then returns to locked mode. Recording stop clears scan state.
+- Connected preview rehearsal, bidirectional marks, slider override and stop handling. Added a recording-only 0.4-second hold on the preview, mapped through the viewfinder rotation, zoom and crop, with a yellow target indicator.
+- Added the compact Focus drawer with Set A/B, the manual slider, duration, curve menu, To A/B and Stop. Move from the current position to either mark and reverse mid-pull.
+- Five offline regression tests passed, including focus curves, stale move skipping, manual takeover and target mapping. Physical focus timing and AF stalls remain unmeasured.
+- Signed Release build verified. Refined recording stop and reversal to sample elapsed time instead of reusing a potentially stale display value.
+- Rechecked the five offline tests and verified the updated signed iOS Release build.
+- Installed the updated Release build on the paired iPhone and confirmed the app listing. No recording or camera session started. Pending handheld testing of pulls and emergency point focus.
+- Follow-up review found no visible tap AF control, only a recording hold. Automated moves waited for lens completion and another RAW tick, skipping intermediate positions. Plan a separate timed pull path and visible one-shot tap control.
+- Separated automated lens commands from the manual completion gate. A 60 Hz dispatch timer on the camera queue coalesces missed events, stops at the endpoint and yields to manual commands or one-shot focus. Preview and recording share the timer.
+- Added Tap AF to the drawer and direct preview taps. During recording Tap AF arms one tap and the hold shortcut remains. Kept the manual slider and normal startup lock. Added continuous sampling coverage without actuator callbacks.
+- Five offline regressions passed, including 60 consecutive trajectory samples without completion callbacks. Signed Release build verified. Device cadence still needs visual testing.
+- Installed the Tap AF and timed pull revision on the paired iPhone and verified its listing. No camera or microphone test performed.
+- User reported skipped frames and lens jumps on the 60 Hz build. Offline sample counts did not predict hardware response. Remove overlapping commands and redundant Tap AF arming, then test delayed callbacks and stop behavior.
+- Removed Tap AF and the 60 Hz timer. Preview taps and recording holds remain. Timed moves use the manual completion gate and recording RAW delivery counter. Stop and reversal now use the last issued target. A slow camera can extend duration.
+- Six standalone XCTest checks passed, including delayed lens callbacks, repeated frame counts, reversal across all curves and endpoint arrival. Signed iOS Release and diff checks passed. No live recording yet.
+- Installed the paced revision on the paired iPhone and confirmed the app listing. User testing remains necessary for actual capture cadence and lens motion.
+- LiDAR feasibility test started. Current pipeline uses physical cameras, photo preset and a 24 fps sensor lock. Check depth and Bayer availability together before benchmarking.
+- Built an isolated camera-only probe using the signed app ID. Verified the original signed Release for restoration. Probe logs configuration and depth callback counts only.
+- Phone exposes Bayer on the running 1× LiDAR photo graph with 23 depth callbacks in one second. Physical tele has no depth formats but the device advertises tele + LiDAR MultiCam. Test that graph separately and verify 1× with real captures.
+- Single-camera sweep finished. Switching activeFormat manually lost Bayer even at 4032×3024. First MultiCam sweep found no Bayer, but session stopped after 5 formats. Retesting feasible configurations with a hardware cost check.
+- MultiCam repeat completed. No Bayer on the 19 running telephoto combinations. See EXPERIMENTS.md. Built isolated optimized OwLens benchmark with 1× LiDAR and automatic test-only movie removal after media inspection.
+- First 1× A/B passed at 24 fresh fps (485 physical wide and 483 LiDAR), no held frames. 488 depth callbacks in the LiDAR recording window. Both test MOVs verified and removed. Next compare decoded luma and temporal variation.
+- Second A/B failed the cadence check in both paths (22.32 vs 21.77 fresh fps). Decoded one-second samples differed in brightness and temporal variation. Avoid attributing the difference to depth without a controlled repeat.
+- Original signed paced-focus Release restored and app listing verified. All four new MOVs removed after media verification. No production LiDAR change. User still sees focus freezing. The benchmark did not command focus changes. Both the manual completion gate and fresh RAW frame gate can pause pull progression. Next correlate actuator completion, RAW timestamps, preview presentation and writer holds during a controlled focus pull. Results in EXPERIMENTS.md.
+- Closed the LiDAR experiment at user request. Removed the isolated artifacts/depth probe, benchmark copies, temporary builds and reports. Aggregate results remain in EXPERIMENTS.md. Production source and restored phone build already exclude LiDAR. Retain manual A/B pulls, preview tap and recording hold AF. No further focus experiments planned.
+- Compatibility audit found iOS 17 target, runtime Bayer gate, broad identifier table and iPhone 12 Pro-specific pacing. The unverified-device flag has no UI consumer. The model list does not certify performance.
+- Cleanup verified with source scan and git diff --check. Six offline focus tests passed. No reinstall needed.
+- Started native resolution work. Existing app requests up to 4032×3024 when available and encodes 2016×1512 or 1920×1080. Check real hardware Main10 support and cadence before enabling any larger mode.
+- Native 4032×3024 hardware HEVC Main10 prepared on the A14. First 1× recording at 150 Mbps verified 10-bit dimensions but had four RAW errors, five held frames, 23.75 fresh fps. Test 2× and reduce native processing overhead.
+- Added format choices filtered by live Bayer dimensions and hardware HEVC Main10 preparation. Initial fused wide 20 s passed, tele missed. Longer trial hit serious thermal state. Testing a half-size monitoring texture with independent full-resolution encoder samples.
+- Compact monitor native S-Log3 and Apple Log 2 matched every packed 10-bit encoder byte against the independent reference in both orientations on Mac. Offline Metal also passed 56 fused and 48 fallback comparisons. Cooling without external hardware per user.
+- Compact-monitor 2× passed 1,477 fresh frames at 24.0 fps, no holds, errors or drops in 61.54 seconds without external cooling. Signed Release and eight standalone tests passed. Cool down before 1×.
+- Added repeatable -OwLensTestNative benchmark flag, documented mode choices, verified signed Release and eight tests. A 1× repeat is underway after idle cooling.
+- 1× completed 1,482 fresh frames in 61.75 seconds at native Bayer and encoded 4032×3024. Both final runs passed. Verified automatic deletion for all seven benchmark movies, installed the normal signed Release and confirmed the app listing. See EXPERIMENTS.md for test limits. No GitHub release.
+- Resolution UX review found tap cycling and a hidden long-press grid. Replace with a single-tap, aspect-grouped selector using existing supported formats and lock states.
+- Replaced cycling with a direct two-row picker. The top button shows the resolution and aspect ratio. The picker highlights the active size and closes on selection. Re-selecting the current size preserves the configured bitrate.
+- Signed Release and eight offline tests passed. No remaining cycleFormat calls. On-device picker interaction still needs a visual check.
+- Installed resolution picker on the paired iPhone and verified the app listing. No capture or encoder changes in this step.
+- 4:2:2 check. Existing HEVC Log uses Main10 and P010. ProRes uses 10-bit 4:2:2 only when supported. Test hardware HEVC Main42210 and ProRes from generated frames, including encoded stream metadata.
+- Hardware-only VideoToolbox encoded 10-bit 4:2:2 HEVC at all five sizes (hvcC profile 4 chroma 2 depths 10/10). Hardware ProRes sessions failed with -12908. Restored normal app. Check temporary movie with generated frames.
+- AVAssetWriter.canApply rejected Main42210 with A14 writer settings at both open-gate sizes. Main10 controls completed. Test compressed sample passthrough next.
+- Verified hardware HEVC 422 10-bit passthrough in both open-gate MOV sizes with 120/120 synthetic samples each. Removed temporary movies and restored 2.3.2 (70). Shipping HEVC stays 420 pending integration and sustained live tests. See EXPERIMENTS.md.
+- Added Main42210 compressed passthrough with bounded queues, stream format guard and final drain. Chroma switch in Codec & Bitrate. User requested installation before sustained testing.
+- Extended native Metal packing to full-height chroma. First compile needed an iOS 17.4 hardware selection guard. Added it before rebuilding.
+- Signed Release passed signature verification and installed on iPhone 12 Pro as 2.3.2 (70). HEVC Log defaults to 422 on this model. User requested install only. Live 1× and 2× sustained cadence, quality and A/V sync remain unverified.
+- Found auto lock could reapply rounded WB through manual exposure updates. Preserved lens-specific gains on record, control lock and Auto off. Added stale-write guard and convergence check. Building and testing now.
+- AWB Release signature and diff checks passed. Standalone Swift assertions passed for stability, drift, hardware adjustment, lens changes, invalid samples and gaps. XCTest runner unavailable in bare Swift. No device install or neutral-target measurements yet.
+- Replaced the single chroma toggle with two direct choices inside the existing 44 pt header, keeping Close at the right edge. Checking Release and offline Metal regressions.
+- Chroma selector signed Release passed and existing Metal test passed 56 fused and 48 fallback comparisons. Extended full-resolution packing comparisons to include 422 for both Log curves and orientations.
+- Offline Metal passed all eight 4032×3024 packing comparisons. See EXPERIMENTS.md. No phone installation or live recording in this step. Sustained 422 capture and on-device selector layout remain open.
+- User confirmed HEVC 4:2:2 recording works on the installed iPhone 12 Pro build. The newer chroma selector and AWB changes remain local. Sustained 4K Open Gate 24 fps and A/V sync on both lenses remain unmeasured for 4:2:2.
+- Updated the camera HUD short label to APPLE LOG 2. The single-line pill sizes to its content. Profile encoding and filenames unchanged.
+- Signed Release verified for installation with the new label, chroma selector and AWB fixes.
+- First installation blocked by iOS device lock (10003). Retry once unlocked.
+- Verified the Apple Log 2 label in Swift. Installed signed Release on the unlocked iPhone 12 Pro and confirmed the app listing. No live recording tests during this update.
+- Replaced the two chroma choices with one cycling tile beside Codec and Bitrate. Preserved the saved preference and recording lock. Checking signed Release.
+- Cycling chroma UI passed signed Release build, signature verification and diff checks. No installation or phone layout check for this revision.
+- Installed the signed cycling chroma build on the paired iPhone 12 Pro and verified the app listing. No recording or visual test during installation.
+- Prepared 2.4.0 (71). Replaced audio array shifts with fixed-capacity queues, reused timing storage, removed redundant Log metadata writes and unused AWB flag. Validating before publication.
+- Build 71 unsigned clean Release passed package validation. Eleven standalone tests, offline Metal and queue benchmark completed. See EXPERIMENTS.md. Release SHA-256 5e7af1b238175fbd2fd0d275d9fc5cbca2a42dca6c1655843e1685b919ca371e.

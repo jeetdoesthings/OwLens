@@ -33,8 +33,14 @@ done
 } > "$out/Models.swift"
 cat > "$out/main.swift" <<'SWIFT'
 import Foundation
+import Metal
 guard let candidate = MetalPipeline(customLibraryURL: URL(fileURLWithPath: CommandLine.arguments[1])),
       let reference = MetalPipeline(customLibraryURL: URL(fileURLWithPath: CommandLine.arguments[2])) else { exit(2) }
+#if !COMPACT
+guard let device = MTLCreateSystemDefaultDevice(),
+      let library = try? device.makeLibrary(URL: URL(fileURLWithPath: CommandLine.arguments[1])),
+      candidate.runClippingOverlayRegression(testLibrary: library) else { exit(1) }
+#endif
 guard candidate.runSyntheticHotPixelTest(), candidate.runScopeSamplingRegression(),
       candidate.runDNGGainMapTest() else { exit(1) }
 #if COMPACT

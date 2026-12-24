@@ -8,6 +8,56 @@ import simd
 @testable import OwLens
 
 final class OwLensRegressionTests: XCTestCase {
+    func testAudioQueueWrapAndReuse() {
+        for capacity in [1, 3, 256, 1024] {
+            var queue = AudioPacketQueue<Int>(capacity: capacity)
+            XCTAssertNil(queue.popFirst())
+            for value in 0..<capacity { queue.append(value) }
+            XCTAssertTrue(queue.isFull)
+            for value in 0..<(capacity * 3) {
+                XCTAssertEqual(queue.first, value)
+                XCTAssertEqual(queue.popFirst(), value)
+                queue.append(value + capacity)
+            }
+            queue.removeAll()
+            XCTAssertNil(queue.first)
+            XCTAssertEqual(queue.count, 0)
+            queue.append(77)
+            XCTAssertEqual(queue.popFirst(), 77)
+        }
+    }
+
+    func testAudioQueueReleasesDrainedPackets() {
+        var queue = AudioPacketQueue<NSObject>(capacity: 2)
+        weak var packet: NSObject?
+        do {
+            let sample = NSObject()
+            packet = sample
+            queue.append(sample)
+        }
+        XCTAssertNotNil(packet)
+        queue.popFirst()
+        XCTAssertNil(packet)
+    }
+
+    func testWhiteBalanceStability() {
+        var meter = WhiteBalanceStability()
+        func stable(_ t: Double, _ red: Float = 2, lens: String = "wide", busy: Bool = false) -> Bool {
+            meter.settled(SIMD2(red, 1.5), lensID: lens, adjusting: busy, now: t)
+        }
+        XCTAssertFalse(stable(0))
+        XCTAssertFalse(stable(0.2, 2.01))
+        XCTAssertTrue(stable(0.31, 1.99))
+        XCTAssertFalse(stable(0.4, 2.05))
+        XCTAssertFalse(stable(0.5, 2.05, busy: true))
+        XCTAssertFalse(stable(0.9, 2.05))
+        XCTAssertTrue(stable(1.25, 2.05))
+        XCTAssertFalse(stable(1.6, 2.05, lens: "tele"))
+        XCTAssertFalse(stable(2.4, 2.05, lens: "tele"))
+        XCTAssertFalse(stable(2.8, .nan, lens: "tele"))
+        XCTAssertFalse(stable(3.2, 2.05, lens: "tele"))
+    }
+
     func testIdleMonitorIsOnlyActiveForVisibleStandby() {
         for flags in 0..<16 {
             XCTAssertEqual(CameraViewModel.needsIdleMonitor(active: flags & 1 != 0,
@@ -153,6 +203,141 @@ final class OwLensRegressionTests: XCTestCase {
         var changed = settings
         changed.showFocusPeaking = true
         XCTAssertNotEqual(original, CameraPreviewView.DrawSignature(frameRevision: 1, settings: changed, drawableSize: size, interfaceFlipped: false))
+    }
+
+    func testLegacyFocusSettingsDoNotOverrideFarStart() throws {
+        XCTAssertEqual(CaptureController.farthestFocus, 1)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(CameraConfiguration())) as? [String: Any])
+        legacy["autoFocus"] = true
+        legacy["manualFocus"] = 0.2
+        legacy["iso"] = 250
+        let config = try JSONDecoder().decode(CameraConfiguration.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertEqual(config.iso, 250)
+        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(config)) as? [String: Any])
+        XCTAssertNil(saved["autoFocus"])
+        XCTAssertNil(saved["manualFocus"])
+    }
+
+    func testRecordingFocusCoalescesUntilLensCompletes() {
+        var focus = CaptureController.RecordingFocus()
+        focus.request(.nan)
+        XCTAssertNil(focus.take())
+        focus.request(-1)
+        XCTAssertEqual(focus.take(), 0)
+        focus.request(0.25)
+        focus.request(0.75)
+        XCTAssertNil(focus.take())
+        focus.complete()
+        XCTAssertEqual(focus.take(), 0.75)
+        focus.complete()
+        focus.request(0.75)
+        XCTAssertNil(focus.take())
+        focus.request(2)
+        XCTAssertEqual(focus.take(), 1)
+        focus.complete(failed: true)
+        focus.request(1)
+        XCTAssertEqual(focus.take(), 1)
+    }
+
+    func testResolutionFiltersSensorEncoderAndLens() {
+        let all = Set(RecordingFormat.allCases)
+        func formats(_ w: Int, _ h: Int, _ supported: Set<RecordingFormat>, ultra: Bool = false) -> [RecordingFormat] {
+            RecordingFormat.available(width: w, height: h, encodable: supported, lowLatencyUltraWide: ultra)
+        }
+        XCTAssertEqual(formats(4032, 3024, all), RecordingFormat.allCases)
+        XCTAssertEqual(formats(8064, 6048, all), RecordingFormat.allCases)
+        XCTAssertEqual(formats(4032, 3024, []), [.openGate, .hd169])
+        XCTAssertEqual(formats(3840, 2160, all), [.openGate, .hd169, .gate27, .uhd])
+        XCTAssertEqual(formats(4224, 3024, all, ultra: true), [.openGate, .hd169])
+        XCTAssertEqual(formats(1920, 1080, all), [.hd169])
+        XCTAssertTrue(formats(1280, 720, all).isEmpty)
+        XCTAssertEqual(formats(4032, 3024, [.gate4K]), [.openGate, .hd169, .gate4K])
+    }
+
+    func testHighResolutionPresetCompatibility() {
+        for format in [RecordingFormat.gate4K, .uhd, .gate27] {
+            var config = CameraConfiguration()
+            config.format = format.rawValue
+            config.codec = VideoCodecOption.proRes422.rawValue
+            config.validate()
+            XCTAssertEqual(config.codec, VideoCodecOption.hevc.rawValue)
+            XCTAssertEqual(config.format, format.rawValue)
+            XCTAssertEqual(format.suggestedBitratePreset, .mbps150)
+        }
+        XCTAssertEqual(RecordingFormat.gate4K.width * RecordingFormat.gate4K.height, 12_192_768)
+        XCTAssertEqual(RecordingFormat.openGate.suggestedBitratePreset, .mbps100)
+    }
+
+    func testFocusCurvesAndDuration() {
+        XCTAssertEqual(FocusCurve.linear.fraction(0.25), 0.25)
+        XCTAssertEqual(FocusCurve.easeIn.fraction(0.25), 0.0625)
+        XCTAssertEqual(FocusCurve.easeOut.fraction(0.25), 0.4375)
+        XCTAssertEqual(FocusCurve.cinematic.fraction(0.25), 0.15625)
+        for curve in FocusCurve.allCases {
+            for duration in [0.5, 3.0, 10.0] {
+                let move = FocusPull(from: 0.95, to: 0.1, start: 10, duration: duration, curve: curve)
+                XCTAssertEqual(move.position(at: 9), move.from)
+                let points = (0...240).map { move.position(at: 10 + duration * Double($0) / 240) }
+                XCTAssertEqual(points, points.sorted(by: >))
+                XCTAssertEqual(move.position(at: 10 + duration), move.to)
+                XCTAssertEqual(move.position(at: 22), move.to)
+            }
+        }
+    }
+
+    func testPullWaitsForLensAndNewFramesWithoutCatchingUp() {
+        var focus = CaptureController.RecordingFocus()
+        focus.start(FocusPull(from: 0, to: 1, start: 10, duration: 2, curve: .linear))
+        XCTAssertEqual(focus.samplePull(frame: 1), Float(1.0 / 48))
+        XCTAssertNil(focus.samplePull(frame: 12))
+        focus.complete()
+        XCTAssertNil(focus.samplePull(frame: 1))
+        XCTAssertEqual(focus.samplePull(frame: 13), Float(2.0 / 48))
+        focus.request(0.625)
+        XCTAssertNil(focus.take())
+        focus.complete()
+        XCTAssertNil(focus.samplePull(frame: 14))
+        XCTAssertEqual(focus.take(), 0.625)
+        focus.complete()
+        focus.start(FocusPull(from: 0.625, to: 1, start: 14, duration: 1, curve: .linear))
+        focus.clearTargets()
+        XCTAssertNil(focus.samplePull(frame: 15))
+    }
+
+    func testPullEndpointsAndReversalWithDelayedFrames() {
+        for curve in FocusCurve.allCases {
+            var focus = CaptureController.RecordingFocus()
+            focus.start(FocusPull(from: 1, to: 0, start: 0, duration: 3, curve: curve))
+            for i in 1...36 {
+                XCTAssertNotNil(focus.samplePull(frame: i * 3))
+                focus.complete()
+            }
+            let middle = Float(1 - curve.fraction(0.5))
+            XCTAssertEqual(focus.last, middle)
+            focus.start(FocusPull(from: middle, to: 1, start: 10, duration: 0.5, curve: curve))
+            for i in 1...12 {
+                XCTAssertNotNil(focus.samplePull(frame: 108 + i))
+                XCTAssertTrue(focus.inFlight)
+                focus.complete()
+            }
+            XCTAssertEqual(focus.last, 1)
+            XCTAssertNil(focus.pull)
+            XCTAssertNil(focus.samplePull(frame: 121))
+        }
+    }
+
+    func testHoldFocusMapsPreviewCropZoomAndRotation() {
+        let corner = CGPoint(x: 0, y: 0)
+        let source: CGFloat = 4.0 / 3
+        XCTAssertEqual(FocusGeometry.sensorPoint(corner, sourceAspect: source, outputAspect: source,
+                                                 zoom: 1, flipped: false), corner)
+        let cropped = FocusGeometry.sensorPoint(corner, sourceAspect: source, outputAspect: 16.0 / 9,
+                                               zoom: 2, flipped: true)
+        XCTAssertEqual(cropped.x, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(cropped.y, 0.6875, accuracy: 0.0001)
+        let center = CGPoint(x: 0.5, y: 0.5)
+        XCTAssertEqual(FocusGeometry.sensorPoint(center, sourceAspect: source, outputAspect: 16.0 / 9,
+                                                 zoom: 2, flipped: true), center)
     }
 
     func testLeadInWaitsForFinalCallbackWithoutSerializingRecording() {
@@ -347,12 +532,12 @@ final class OwLensRegressionTests: XCTestCase {
         XCTAssertEqual(CameraPreferences.load(from: defaults).audioCodec, "pcm")
         var bad = config
         bad.curve = 2; bad.codec = "proRes422HQ"; bad.format = "openGate"; bad.zoom = 4
-        bad.shutter = 500; bad.kelvin = 12000; bad.manualFocus = -1
+        bad.shutter = 500; bad.kelvin = 12000
         bad.validate()
         XCTAssertEqual(bad.curve, LogCurveType.sLog3Cine.rawValue)
         XCTAssertEqual(bad.codec, VideoCodecOption.hevc.rawValue)
         XCTAssertEqual(bad.zoom, 2); XCTAssertEqual(bad.shutter, 360)
-        XCTAssertEqual(bad.kelvin, 10000); XCTAssertEqual(bad.manualFocus, 0)
+        XCTAssertEqual(bad.kelvin, 10000)
         defaults.set(Data([0, 1, 2]), forKey: CameraConfiguration.storageKey)
         XCTAssertNil(CameraConfiguration.load(from: defaults))
     }
