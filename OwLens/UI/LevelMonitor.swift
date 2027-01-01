@@ -33,7 +33,9 @@ final class LevelMonitor: ObservableObject {
                 .first?.interfaceOrientation ?? .landscapeRight
 
             let angle: Double
-            if interfaceOrientation == .landscapeLeft {
+            if interfaceOrientation == .portrait {
+                angle = atan2(g.x, -g.y) * 180.0 / .pi
+            } else if interfaceOrientation == .landscapeLeft {
                 angle = atan2(-g.y, -g.x) * 180.0 / .pi
             } else {
                 angle = atan2(g.y, g.x) * 180.0 / .pi

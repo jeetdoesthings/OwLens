@@ -1676,7 +1676,7 @@ final class CaptureController: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     /// Called only while idle. Keep the stereo field aligned with the physical
-    /// landscape orientation used for the recorded image, without rotating it
+    /// orientation used for the recorded image, without rotating it
     /// during a take or reconfiguring the capture graph.
     func setStereoOrientation(_ orientation: AVAudioSession.StereoOrientation) {
         captureQueue.async { [weak self] in

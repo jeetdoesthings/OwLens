@@ -252,7 +252,6 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     private var wasControlsLockedBeforeRecording = false
     private var wasAutoWBBeforeRecording = false
     @Published var thermalState: ProcessInfo.ThermalState = .nominal
-    private var latestLandscapeOrientation: UIInterfaceOrientation?
     @Published var selectedCurve: LogCurveType = .sLog3Cine {
         didSet {
             guard !isRecording else { return }
@@ -1099,10 +1098,10 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.rememberLandscapeOrientation()
+                self?.syncStereoOrientation()
             }
             .store(in: &cancellables)
-        rememberLandscapeOrientation()
+        syncStereoOrientation()
 
         refreshIdleCapacity()
         syncStorageMonitor()
@@ -1112,30 +1111,25 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         let activeScene = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive }
-        if let orientation = activeScene?.effectiveGeometry.interfaceOrientation, orientation.isLandscape {
+        if let orientation = activeScene?.effectiveGeometry.interfaceOrientation, orientation != .unknown {
             return orientation
         }
         return .landscapeRight
     }
 
-    private func rememberLandscapeOrientation() {
-        // The display can lag behind the physical device or be rotation-locked.
-        // Flat and portrait readings preserve the last useful landscape reading.
-        switch UIDevice.current.orientation {
-        case .landscapeRight: latestLandscapeOrientation = .landscapeLeft
-        case .landscapeLeft: latestLandscapeOrientation = .landscapeRight
-        default: break
-        }
-        if !isRecording, !isSaving {
-            let orientation = latestLandscapeOrientation ?? viewfinderOrientation
-            captureController.setStereoOrientation(Self.stereoOrientation(for: orientation))
-        }
+    private func syncStereoOrientation() {
+        guard !isRecording, !isSaving else { return }
+        captureController.setStereoOrientation(Self.stereoOrientation(for: viewfinderOrientation))
     }
 
     nonisolated static func stereoOrientation(for orientation: UIInterfaceOrientation) -> AVAudioSession.StereoOrientation {
         // Both orientation enums describe the interface/connector position,
         // not UIDevice's opposite landscape naming convention.
-        orientation == .landscapeLeft ? .landscapeLeft : .landscapeRight
+        switch orientation {
+        case .portrait: return .portrait
+        case .landscapeLeft: return .landscapeLeft
+        default: return .landscapeRight
+        }
     }
 
     private func suspendStandbyWork() {
@@ -2644,8 +2638,8 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
 
         let includeAudio = !audioInputPreference.muted && selectedAudioSource.portUID != nil
 
-        rememberLandscapeOrientation()
-        let recordOrientation = latestLandscapeOrientation ?? viewfinderOrientation
+        // Match the visible interface even with iOS rotation lock enabled.
+        let recordOrientation = viewfinderOrientation
         recordingFlip180.withLock { $0 = recordOrientation == .landscapeLeft }
         let audioChannels = includeAudio ? captureController.prepareAudioForRecording(orientation: Self.stereoOrientation(for: recordOrientation)) : 0
         let audioCodec = AudioCodecOption(rawValue: preferences.audioCodec) ?? .aac

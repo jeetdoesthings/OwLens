@@ -1,10 +1,12 @@
 import SwiftUI
 import AVFoundation
 
-/// Landscape cinema-camera HUD layered over the live viewfinder.
+/// Cinema-camera HUD layered over the live viewfinder.
 /// Monochromatic redesign: every element earns its pixel.
 struct ControlsView: View {
     @ObservedObject var viewModel: CameraViewModel
+    let portrait: Bool
+    @EnvironmentObject private var orientationLock: OrientationLock
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var encodingDropdown: EncodingField?
 
@@ -24,33 +26,38 @@ struct ControlsView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                // Lens Switcher & Circular Zoom Wheel (Underneath all other UI controls)
-                lensAndZoomWheelLayer(in: geo)
-                    .zIndex(0)
+                if portrait {
+                    portraitHUD(in: geo)
+                } else {
+                    // Lens Switcher & Circular Zoom Wheel (Underneath all other UI controls)
+                    lensAndZoomWheelLayer(in: geo)
+                        .zIndex(0)
 
-                // Left Monitoring Tools Rail
-                leftToolRail(in: geo)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .zIndex(1)
+                    // Left Monitoring Tools Rail
+                    leftToolRail(in: geo)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .zIndex(1)
 
-                // Top HUD Status Bar
-                topStatusBar(in: geo)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .zIndex(2)
+                    // Top HUD Status Bar
+                    topStatusBar(in: geo)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .zIndex(2)
 
-                // A fixed overlay, independent of the bottom deck's layout.
-                drawerLayer(in: geo)
-                    .zIndex(3)
+                    // A fixed overlay, independent of the bottom deck's layout.
+                    drawerLayer(in: geo)
+                        .zIndex(3)
 
-                // Keep the deck stationary and above the drawer during its slide.
-                bottomExposureDeck(in: geo)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .zIndex(4)
+                    // Keep the deck stationary and above the drawer during its slide.
+                    bottomExposureDeck(in: geo)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .zIndex(4)
 
-                // Right Record Grip (Shutter Trigger & Scopes on top)
-                rightRecordGrip(in: geo)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                    .zIndex(5)
+                    // Right Record Grip (Shutter Trigger & Scopes on top)
+                    rightRecordGrip(in: geo)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                        .zIndex(5)
+
+                }
 
                 // Interactive Toast Pill
                 if let toast = viewModel.activeToast {
@@ -67,7 +74,7 @@ struct ControlsView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
                     .glassPanel(cornerRadius: OwLensTheme.radiusCard, border: OwLensTheme.glassBorderActive, background: OwLensTheme.glassBaseHeavy)
-                    .padding(.top, max(48, ScreenGeometry.topPadding(in: geo) + 38))
+                    .padding(.top, max(48, ScreenGeometry.topPadding(in: geo) + (portrait ? 80 : 38)))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .allowsHitTesting(false)
@@ -141,6 +148,7 @@ struct ControlsView: View {
         /// Effective safe padding for leading edge (clears notch/Dynamic Island + generous margin)
         static func leadingPadding(in geo: GeometryProxy) -> CGFloat {
             let insets = windowInsets
+            if geo.size.height > geo.size.width { return 10 }
             let notch = max(geo.safeAreaInsets.leading, insets.left)
             return notch >= 30 ? (notch + 20) : 28
         }
@@ -148,6 +156,7 @@ struct ControlsView: View {
         /// Effective safe padding for trailing edge (clears notch/Dynamic Island + generous margin)
         static func trailingPadding(in geo: GeometryProxy) -> CGFloat {
             let insets = windowInsets
+            if geo.size.height > geo.size.width { return 10 }
             let notch = max(geo.safeAreaInsets.trailing, insets.right)
             return notch >= 30 ? (notch + 20) : 28
         }
@@ -165,6 +174,60 @@ struct ControlsView: View {
             let safeBottom = max(geo.safeAreaInsets.bottom, insets.bottom)
             return max(16, safeBottom)
         }
+    }
+
+    private func portraitHUD(in geo: GeometryProxy) -> some View {
+        let top = ScreenGeometry.topPadding(in: geo)
+        let bottom = ScreenGeometry.bottomPadding(in: geo)
+        return ZStack {
+            VStack(spacing: 8) {
+                HStack {
+                    leftStatusGroup
+                    Spacer(minLength: 2)
+                    rightStatusGroup
+                }
+                centerStatusGroup
+                if viewModel.showScopes && viewModel.activePanel == nil {
+                    ScopesContainerView(monitor: viewModel.scopeMonitor, mode: "Both")
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .allowsHitTesting(false)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, top)
+
+            if viewModel.activePanel == nil {
+                LensAndZoomWheelControl(viewModel: viewModel, zoomMonitor: viewModel.zoomMonitor)
+                    .padding(.trailing, 12)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+
+            VStack(spacing: 10) {
+                Spacer(minLength: 0)
+                if viewModel.activePanel == nil { leftToolRail(in: geo) }
+                bottomExposureDeck(in: geo)
+                HStack {
+                    screenDimmingButton
+                    Spacer()
+                    recordButton
+                    Spacer()
+                    rememberSettingsButton
+                }
+                .padding(.horizontal, 30)
+            }
+            .padding(.bottom, bottom)
+            drawerLayer(in: geo)
+        }
+    }
+
+    private func aspectLabel(openGate: Bool) -> String {
+        if portrait { return openGate ? "3:4" : "9:16" }
+        return openGate ? "4:3" : "16:9"
+    }
+
+    private func dimensions(_ format: RecordingFormat) -> String {
+        portrait ? "\(format.height)×\(format.width)" : format.detailLabel
     }
 
     // MARK: - Top Status Bar
@@ -259,6 +322,25 @@ struct ControlsView: View {
     private var leftStatusGroup: some View {
         HStack(spacing: 6) {
             RecordingStatus(clock: viewModel.recordingClock, isRecording: viewModel.isRecording)
+
+            if !viewModel.isRecording {
+                let locked = orientationLock.lockedOrientation != nil
+                Button {
+                    Haptics.selection()
+                    orientationLock.toggle()
+                } label: {
+                    Image(systemName: locked ? "lock.rotation" : "rotate.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(locked ? .white : OwLensTheme.textSecondary)
+                        .frame(width: 34, height: 30)
+                        .glassPanel(cornerRadius: OwLensTheme.radiusCard, interactive: true)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isTopLocked)
+                .accessibilityLabel(locked ? "Unlock orientation" : "Lock orientation")
+                .accessibilityValue(locked ? "Locked" : "Automatic")
+            }
 
             if viewModel.droppedFrames > 0 {
                 HStack(spacing: 4) {
@@ -355,7 +437,7 @@ struct ControlsView: View {
                 Text(format == .openGate ? "2K" : format.shortLabel)
                     .font(.appFont(.bold, size: 12))
                     .foregroundColor(OwLensTheme.textPrimary)
-                Text(format.openAspect ? "4:3" : "16:9")
+                Text(aspectLabel(openGate: format.openAspect))
                     .font(.appMono(.medium, size: 8))
                     .foregroundColor(OwLensTheme.textSecondary)
                 Image(systemName: viewModel.activePanel == .format ? "chevron.up" : "chevron.down")
@@ -373,7 +455,7 @@ struct ControlsView: View {
         .disabled(locked)
         .opacity(locked ? 0.4 : 1)
         .accessibilityLabel("Resolution")
-        .accessibilityValue(format.displayName + ", " + format.detailLabel)
+        .accessibilityValue(format.shortLabel + ", " + aspectLabel(openGate: format.openAspect) + ", " + dimensions(format))
         .accessibilityHint("Shows available resolutions")
     }
 
@@ -477,7 +559,8 @@ struct ControlsView: View {
     private func leftToolRail(in geo: GeometryProxy) -> some View {
         let safeLeading = ScreenGeometry.leadingPadding(in: geo)
 
-        return VStack(spacing: 4) {
+        let layout = portrait ? AnyLayout(HStackLayout(spacing: 4)) : AnyLayout(VStackLayout(spacing: 4))
+        return layout {
             monitoringToolButton("Rec. 709 preview",
                 text: "709",
                 isActive: viewModel.showDisplayLUT
@@ -523,7 +606,7 @@ struct ControlsView: View {
         }
         .padding(4)
         .owGlassGroup()
-        .padding(.leading, safeLeading)
+        .padding(.leading, portrait ? 0 : safeLeading)
     }
 
     private func monitoringToolButton(
@@ -566,7 +649,8 @@ struct ControlsView: View {
     private func bottomExposureDeck(in geo: GeometryProxy) -> some View {
         let safeBottom = ScreenGeometry.bottomPadding(in: geo)
 
-        return HStack(spacing: 6) {
+        let scale = portrait ? min(1, (geo.size.width - 32) / 374) : 1
+        return HStack(spacing: portrait ? 4 : 6) {
             // ISO & Shutter Angle
             deckTile(
                 title: "EXPOSURE",
@@ -574,7 +658,7 @@ struct ControlsView: View {
                 subvalue: viewModel.shutterSpeedText.isEmpty ? "MANUAL" : viewModel.shutterSpeedText,
                 isSelected: viewModel.activePanel == .exposure,
                 isDisabled: exposureControlsDisabled,
-                width: 98
+                width: 98 * scale
             ) {
                 viewModel.togglePanel(.exposure)
             }
@@ -586,7 +670,7 @@ struct ControlsView: View {
                 subvalue: viewModel.isAutoWhiteBalanceEnabled ? "AUTO" : "MANUAL",
                 isSelected: viewModel.activePanel == .wb,
                 isDisabled: exposureControlsDisabled,
-                width: 72
+                width: 72 * scale
             ) {
                 viewModel.togglePanel(.wb)
             }
@@ -597,7 +681,7 @@ struct ControlsView: View {
                 subvalue: viewModel.supportsManualFocus ? String(format: "%.2f", viewModel.focusLensPosition) : "LENS",
                 isSelected: viewModel.activePanel == .focus,
                 isDisabled: !viewModel.supportsManualFocus || (exposureControlsDisabled && !viewModel.canPullFocus),
-                width: 64
+                width: 64 * scale
             ) {
                 viewModel.togglePanel(.focus)
             }
@@ -609,21 +693,21 @@ struct ControlsView: View {
                 subvalue: viewModel.selectedCodec == .hevc ? "HEVC" : "PRORES",
                 isSelected: viewModel.activePanel == .bitrate,
                 isDisabled: viewModel.isRecording || viewModel.isSaving || viewModel.controlsLocked,
-                width: 68
+                width: 68 * scale
             ) {
                 viewModel.togglePanel(.bitrate)
             }
 
             // Audio Source with Live VU Meter
-            audioDeckTile
+            audioDeckTile(width: 72 * scale)
         }
         .owGlassGroup()
-        .padding(.horizontal, 40)
-        .padding(.bottom, safeBottom)
+        .padding(.horizontal, portrait ? 8 : 40)
+        .padding(.bottom, portrait ? 0 : safeBottom)
     }
 
-    private var audioDeckTile: some View {
-        AudioDeckTile(
+    private func audioDeckTile(width: CGFloat) -> some View {
+        AudioDeckTile(width: width,
             audioMonitor: viewModel.audioMonitor,
             isSelected: viewModel.activePanel == .mic,
             isDisabled: viewModel.isRecording || viewModel.isSaving || viewModel.controlsLocked,
@@ -684,7 +768,7 @@ struct ControlsView: View {
     // MARK: - Transient Status & Floating Panels
 
     private func drawerLayer(in geo: GeometryProxy) -> some View {
-        let clearance = ScreenGeometry.bottomPadding(in: geo) + 44 + 8
+        let clearance = ScreenGeometry.bottomPadding(in: geo) + 44 + 8 + (portrait ? 78 : 0)
 
         return ZStack(alignment: .bottom) {
             // The host remains the same size when the drawer is inserted or removed.
@@ -714,7 +798,7 @@ struct ControlsView: View {
                 }
                 .animation(windowMotion(isPresented: viewModel.activePanel != nil), value: viewModel.activePanel)
             }
-            .padding(.horizontal, 80)
+            .padding(.horizontal, portrait ? 8 : 80)
             .padding(.bottom, clearance)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1094,10 +1178,10 @@ struct ControlsView: View {
         if !formats.isEmpty {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(openGate ? "4:3" : "16:9")
+                    Text(aspectLabel(openGate: openGate))
                         .font(.appMono(.bold, size: 12))
                         .foregroundColor(OwLensTheme.textPrimary)
-                    Text(openGate ? "Open Gate" : "Widescreen")
+                    Text(openGate ? "Open Gate" : (portrait ? "Vertical" : "Widescreen"))
                         .font(.appFont(.medium, size: 10))
                         .foregroundColor(OwLensTheme.textSecondary)
                 }
@@ -1131,7 +1215,7 @@ struct ControlsView: View {
                     }
                     Text(title).font(.appFont(.bold, size: 12))
                 }
-                Text(format.detailLabel)
+                Text(dimensions(format))
                     .font(.appMono(.medium, size: 10))
                     .foregroundColor(selected ? OwLensTheme.selectedInk.opacity(0.75) : OwLensTheme.textSecondary)
             }
@@ -1143,8 +1227,8 @@ struct ControlsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(title + (format.openAspect ? " Open Gate, 4 by 3" : " Widescreen, 16 by 9"))
-        .accessibilityValue(format.detailLabel)
+        .accessibilityLabel(title + ", " + aspectLabel(openGate: format.openAspect))
+        .accessibilityValue(dimensions(format))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -2405,6 +2489,7 @@ private struct ScopesContainerView: View {
 /// Isolated audio deck tile that re-renders only when the live VU meter updates,
 /// shielding the parent HUD from 50–100 Hz CoreAudio buffer invalidations.
 private struct AudioDeckTile: View {
+    let width: CGFloat
     @ObservedObject var audioMonitor: AudioMonitor
     let isSelected: Bool
     let isDisabled: Bool
@@ -2454,7 +2539,7 @@ private struct AudioDeckTile: View {
                     .accessibilityLabel("Audio peak \(Int(AudioMonitor.dbFS(audioMonitor.level))) dBFS")
                 }
             }
-            .frame(width: 72, height: 44)
+            .frame(width: width, height: 44)
             .glassDeckTile(selected: isSelected, disabled: isDisabled)
             .contentShape(Rectangle())
         }

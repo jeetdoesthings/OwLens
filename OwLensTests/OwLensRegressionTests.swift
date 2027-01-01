@@ -854,7 +854,48 @@ final class OwLensRegressionTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testOrientationLockModes() {
+        XCTAssertEqual(OrientationLock.normalized(.unknown), .landscapeRight)
+        XCTAssertEqual(OrientationLock.normalized(.portraitUpsideDown), .landscapeRight)
+        XCTAssertEqual(OrientationLock.mask(for: nil), .allButUpsideDown)
+        XCTAssertEqual(OrientationLock.mask(for: OrientationLock.normalized(.portrait)), .portrait)
+        XCTAssertEqual(OrientationLock.mask(for: OrientationLock.normalized(.landscapeLeft)), .landscapeLeft)
+        XCTAssertEqual(OrientationLock.mask(for: OrientationLock.normalized(.landscapeRight)), .landscapeRight)
+
+        // Unlocked before recording -> temporarily locked to current orientation, then restored.
+        let started = OrientationLock.recordingLockTransition(
+            locked: nil, restoreUnlock: false, isRecording: true, current: .portrait)
+        XCTAssertEqual(started.locked, .portrait)
+        XCTAssertTrue(started.restoreUnlock)
+        let stopped = OrientationLock.recordingLockTransition(
+            locked: started.locked, restoreUnlock: started.restoreUnlock, isRecording: false, current: .portrait)
+        XCTAssertNil(stopped.locked)
+        XCTAssertFalse(stopped.restoreUnlock)
+
+        // Already locked before recording -> remains locked after stop.
+        let keptStart = OrientationLock.recordingLockTransition(
+            locked: .landscapeLeft, restoreUnlock: false, isRecording: true, current: .portrait)
+        XCTAssertEqual(keptStart.locked, .landscapeLeft)
+        XCTAssertFalse(keptStart.restoreUnlock)
+        let keptStop = OrientationLock.recordingLockTransition(
+            locked: keptStart.locked, restoreUnlock: keptStart.restoreUnlock, isRecording: false, current: .portrait)
+        XCTAssertEqual(keptStop.locked, .landscapeLeft)
+        XCTAssertFalse(keptStop.restoreUnlock)
+    }
+
+    func testMovieRotationPreservesFullFrame() {
+        for (width, height) in [(4032, 3024), (3840, 2160), (2688, 2016), (2016, 1512), (1920, 1080)] {
+            let frame = CGRect(x: 0, y: 0, width: width, height: height)
+            let rotation = VideoWriter.movieTransform(portrait: true, height: height)
+            XCTAssertEqual(frame.applying(rotation), CGRect(x: 0, y: 0, width: height, height: width))
+            XCTAssertEqual(CGPoint.zero.applying(rotation), CGPoint(x: height, y: 0))
+            XCTAssertEqual(VideoWriter.movieTransform(portrait: false, height: height), .identity)
+        }
+    }
+
     func testStereoOrientationMatchesVideoOrientation() {
+        XCTAssertEqual(CameraViewModel.stereoOrientation(for: .portrait), .portrait)
         XCTAssertEqual(CameraViewModel.stereoOrientation(for: .landscapeLeft), .landscapeLeft)
         XCTAssertEqual(CameraViewModel.stereoOrientation(for: .landscapeRight), .landscapeRight)
     }

@@ -298,3 +298,7 @@ The signed Release compiled. Tools/offline-metal.sh passed all eight native comp
 The optimized Mac queue microbenchmark rotated a single NSObject reference 500,000 times per queue size. At depths 4, 256 and 1,024 the array took 7.72, 20.98 and 46.64 ms. The fixed ring took 4.89, 2.77 and 1.98 ms. These are single-run container measurements. They exclude capture, encoding and disk I/O. The queues reserve 1,280 optional reference slots combined and release packets as they drain.
 
 Eleven standalone XCTest cases passed including wraparound, packet release, focus, resolution and WB stability. Offline Metal passed 56 fused and 48 fallback comparisons plus eight native packing checks. The clean Release package contains the arm64 app, widget and Metal library. Live sustained 4:2:2 recording and sync remain unverified for this build.
+
+## Portrait movie geometry
+
+Encoded three synthetic HEVC frames per MOV with the writer's transform and read the track back using AVURLAsset. All ten cases passed. Landscape retained the original raster and portrait swapped width and height with origin (0, 0) at 4032×3024, 3840×2160, 2688×2016, 2016×1512 and 1920×1080. This checks track geometry only. Live orientation, touch mapping and stereo direction still need device testing.

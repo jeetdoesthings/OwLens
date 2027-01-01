@@ -4,6 +4,15 @@
 
 🦉 **OwLens** is a native iOS cinema camera that captures Bayer RAW still frames and processes them on the GPU into grading-friendly 10-bit Log video, with manual camera controls.
 
+## What's new in v2.4.1
+
+- Added portrait recording support (`3:4` Open Gate and `9:16` Vertical) using a clockwise MOV display transform that keeps native sensor dimensions and chroma sampling intact, with matching portrait stereo orientation and preview/focus coordinates.
+- Added a portrait HUD with bottom shutter controls, horizontal monitoring tools, scaled exposure deck and portrait resolution labels.
+- Added an orientation lock toggle beside remaining time (starts locked in landscape on first launch, remembers the last locked orientation and relocks on background).
+- Automatically holds the current orientation while recording or saving when unlocked, then restores automatic rotation once idle.
+
+The portrait movie transform passed ten synthetic track-geometry checks alongside the orientation-lock, stereo-orientation, 11 regression tests and offline Metal checks. Live portrait controls, focus alignment, orientation relock, stereo direction and sustained 4K 4:2:2 cadence/sync still need on-device verification.
+
 ## What's new in v2.4.0
 
 - Choose a resolution directly, including 4032 × 3024 Open Gate on supported devices and lenses.
@@ -84,6 +93,8 @@ Four short iPhone 12 Pro trials at 2016×1512 delivered 24 distinct fps in S-Log
 - Photos and Files destinations, storage budgeting, and recovery of unfinished recordings.
 
 ## Framing & Recording Modes
+
+OwLens starts locked in landscape on first launch. Tap the rotation lock beside remaining time to enable rotation, then turn the phone before tapping Record. Tap again to lock the current view. Leaving the app also locks and saves the current orientation. Portrait Open Gate plays at 3:4 and widescreen plays at 9:16. The orientation stays fixed for the take. OwLens stores rotation in the MOV track to preserve the full frame. Editors that ignore this metadata need a 90° clockwise rotation.
 
 | Mode | Output resolution | Aspect ratio | HEVC bitrate |
 | :--- | :---: | :---: | :---: |

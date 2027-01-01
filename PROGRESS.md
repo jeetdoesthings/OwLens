@@ -171,3 +171,18 @@ The original eleven-phase roadmap used different numbering. These checkpoints su
 - Prepared 2.4.0 (71). Replaced audio array shifts with fixed-capacity queues, reused timing storage, removed redundant Log metadata writes and unused AWB flag. Validating before publication.
 - Build 71 unsigned clean Release passed package validation. Eleven standalone tests, offline Metal and queue benchmark completed. See EXPERIMENTS.md. Release SHA-256 5e7af1b238175fbd2fd0d275d9fc5cbca2a42dca6c1655843e1685b919ca371e.
 - Published v2.4.0 (71) at 4830634 on GitHub. Verified main and tag at release time and compared the public IPA download byte for byte with the local package. Remaining checks are sustained 4K HEVC 422 cadence and A/V sync.
+- Signed Release compiled from sources matching v2.4.0. Verified signature and app and widget version 2.4.0 (71) for device installation.
+- Installed and confirmed 2.4.0 (71) on the paired iPhone 12 Pro. No recording tests during installation.
+- Added portrait orientation, clockwise MOV display transform and matching stereo orientation. Preview and focus gestures share sensor coordinates. Next verify portrait controls and track geometry.
+- Added a portrait HUD with bottom shutter, horizontal monitoring tools, adaptive deck and portrait resolution labels. Building the signed Release.
+- Signed Release build and signature verification passed. Built plist supports upright portrait and both landscapes. All ten synthetic track checks passed. See [portrait movie geometry](EXPERIMENTS.md#portrait-movie-geometry). No device installation or live testing.
+- Documented portrait recording and added rotation and stereo regression tests. Swift parsing and diff checks passed. XCTest suite not run. Next check portrait controls, focus alignment and playback on device.
+- Installed the signed portrait build on iPhone 12 Pro and verified the device lists OwLens 2.4.0 (71). No live tests. Next verify portrait controls and playback.
+- Added orientation lock beside remaining time before recording. Default landscape right, restore saved side or portrait, relock on background. Next verify build and mask selection.
+- Signed Release verified. Added regression tests and README instructions. Initial temporary test extraction failed on the wrong input file, then all six isolated policy checks passed with stand-in enums. Swift test syntax and diff checks passed. No available simulator. Pending installation and physical rotation test.
+- Verified the signed binary contains the orientation lock preference and installed it on iPhone 12 Pro. iOS lists OwLens 2.4.0 (71). Physical rotation and relock on reopening remain untested.
+- Reinstall blocked by expired widget provisioning profile. Retrying with automatic signing.
+- First rebuild reported missing Metal compiler. Verified xcrun metal now resolves the installed toolchain. Retrying.
+- Signed Release rebuilt and installed on iPhone 12 Pro. Verified iOS app listing. No live tests.
+- Patched OrientationLock and RootView to hold the current interface orientation while recording or saving when rotation is unlocked, restoring automatic rotation afterward without overwriting the saved lock preference. Locking on background while temporarily held saves the current orientation.
+- Prepared 2.4.1 (72). Verified 11 regression tests, 3 portrait/orientation-lock/stereo tests, and offline Metal parity checks. Clean unsigned Release IPA passed plist, arm64, unsigned, Metal library, and zip checks. Release SHA-256 `a22012f3ea446f925f8dcfc67ca8ae8746b30be923d94b61c81e63af0e29dc87`.

@@ -4,8 +4,97 @@ import AVKit
 import MediaPlayer
 import Combine
 
+@MainActor
+final class OrientationLock: NSObject, UIApplicationDelegate, ObservableObject {
+    private static let preference = "lockedInterfaceOrientation"
+    @Published private(set) var lockedOrientation: UIInterfaceOrientation? = {
+        let saved = UserDefaults.standard.integer(forKey: OrientationLock.preference)
+        return normalized(UIInterfaceOrientation(rawValue: saved) ?? .unknown)
+    }()
+
+    static func normalized(_ orientation: UIInterfaceOrientation) -> UIInterfaceOrientation {
+        switch orientation {
+        case .portrait, .landscapeLeft, .landscapeRight: return orientation
+        default: return .landscapeRight
+        }
+    }
+
+    static func mask(for orientation: UIInterfaceOrientation?) -> UIInterfaceOrientationMask {
+        switch orientation {
+        case .portrait: return .portrait
+        case .landscapeLeft: return .landscapeLeft
+        case nil: return .allButUpsideDown
+        default: return .landscapeRight
+        }
+    }
+
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        Self.mask(for: lockedOrientation)
+    }
+
+    private var restoreUnlockAfterRecording = false
+
+    static func recordingLockTransition(locked: UIInterfaceOrientation?,
+                                        restoreUnlock: Bool,
+                                        isRecording: Bool,
+                                        current: UIInterfaceOrientation) -> (locked: UIInterfaceOrientation?, restoreUnlock: Bool) {
+        if isRecording {
+            guard locked == nil else { return (locked, restoreUnlock) }
+            return (normalized(current), true)
+        } else if restoreUnlock {
+            return (nil, false)
+        }
+        return (locked, false)
+    }
+
+    func toggle() {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else { return }
+        restoreUnlockAfterRecording = false
+        if lockedOrientation == nil {
+            lock(scene)
+        } else {
+            lockedOrientation = nil
+            scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        }
+    }
+
+    func setRecording(_ isRecording: Bool) {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        let next = Self.recordingLockTransition(
+            locked: lockedOrientation,
+            restoreUnlock: restoreUnlockAfterRecording,
+            isRecording: isRecording,
+            current: scene.effectiveGeometry.interfaceOrientation
+        )
+        guard next.locked != lockedOrientation || next.restoreUnlock != restoreUnlockAfterRecording else { return }
+        restoreUnlockAfterRecording = next.restoreUnlock
+        lockedOrientation = next.locked
+        scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+    }
+
+    func lockOnExit() {
+        guard lockedOrientation == nil || restoreUnlockAfterRecording,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first
+        else { return }
+        restoreUnlockAfterRecording = false
+        lock(scene)
+    }
+
+    private func lock(_ scene: UIWindowScene) {
+        let orientation = Self.normalized(scene.effectiveGeometry.interfaceOrientation)
+        UserDefaults.standard.set(orientation.rawValue, forKey: Self.preference)
+        lockedOrientation = orientation
+        scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+    }
+}
+
 @main
 struct OwLensApp: App {
+    @UIApplicationDelegateAdaptor(OrientationLock.self) private var orientationLock
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some Scene {
         WindowGroup {
             #if DEBUG
@@ -18,11 +107,15 @@ struct OwLensApp: App {
             RootView()
             #endif
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { orientationLock.lockOnExit() }
+        }
     }
 }
 
 /// Root container managing camera lifecycle, overlays, gestures, and permissions.
 struct RootView: View {
+    @EnvironmentObject private var orientationLock: OrientationLock
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var viewModel = CameraViewModel()
     @State private var permissionDenied = false
@@ -43,93 +136,107 @@ struct RootView: View {
             } else if viewModel.isDeviceUnsupportedForLog {
                 unsupportedView
             } else if let pipeline = viewModel.metalPipeline, viewModel.isCameraReady {
-                GeometryReader { geo in
-                    let videoRect = aspectFitRect(in: geo.size, aspect: viewModel.selectedFormat.aspectRatio)
-
+                GeometryReader { screen in
+                    let portrait = screen.size.height > screen.size.width
+                    let size = screen.size
+                    // Rotate the complete sensor-space view, including its local
+                    // tap/hold coordinates, grid, focus reticle and tally.
                     ZStack {
-                        // Metal Pipeline Preview (Bayer RAW -> Demosaic -> Rec.709/Log preview + Overlays)
-                        CameraPreviewView(
-                            metalPipeline: pipeline,
-                            previewFeed: viewModel.previewFeed,
-                            showClipping: $viewModel.showClipping,
-                            showFocusPeaking: $viewModel.showFocusPeaking,
-                            showDisplayLUT: viewModel.showDisplayLUT,
-                            overlayOnly: false,
-                            onFocusHold: viewModel.canPullFocus ? { location in
-                                guard videoRect.contains(location), videoRect.width > 0, videoRect.height > 0 else { return }
+                        GeometryReader { geo in
+                            let videoRect = aspectFitRect(in: geo.size, aspect: viewModel.selectedFormat.aspectRatio)
+
+                            ZStack {
+                                // Metal Pipeline Preview (Bayer RAW -> Demosaic -> Rec.709/Log preview + Overlays)
+                                CameraPreviewView(
+                                    metalPipeline: pipeline,
+                                    previewFeed: viewModel.previewFeed,
+                                    showClipping: $viewModel.showClipping,
+                                    showFocusPeaking: $viewModel.showFocusPeaking,
+                                    showDisplayLUT: viewModel.showDisplayLUT,
+                                    overlayOnly: false,
+                                    onFocusHold: viewModel.canPullFocus ? { location in
+                                        guard videoRect.contains(location), videoRect.width > 0, videoRect.height > 0 else { return }
+                                        viewModel.refocusOnce(CGPoint(
+                                            x: (location.x - videoRect.minX) / videoRect.width,
+                                            y: (location.y - videoRect.minY) / videoRect.height))
+                                    } : nil
+                                )
+                                .allowsHitTesting(true)
+
+                                // Rule of Thirds Grid & Spirit Level
+                                GridLevelOverlay(
+                                    showGrid: viewModel.showGrid,
+                                    showLevel: !portrait && viewModel.showLevel,
+                                    videoAspect: viewModel.selectedFormat.aspectRatio,
+                                    levelMonitor: viewModel.levelMonitor
+                                )
+
+                                .allowsHitTesting(false)
+
+                                if let point = viewModel.refocusPoint {
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .stroke(Color.yellow, lineWidth: 1.5)
+                                        .frame(width: 46, height: 46)
+                                        .shadow(radius: 2)
+                                        .position(x: videoRect.minX + point.x * videoRect.width,
+                                                  y: videoRect.minY + point.y * videoRect.height)
+                                        .allowsHitTesting(false)
+                                }
+
+                                // Red Recording Tally Frame
+                                if viewModel.isRecording {
+                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                        .strokeBorder(OwLensTheme.recordingRed, lineWidth: 1.5)
+                                        .frame(width: videoRect.width, height: videoRect.height)
+                                        .position(x: videoRect.midX, y: videoRect.midY)
+                                        .allowsHitTesting(false)
+                                        .transition(.opacity)
+                                }
+
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture(coordinateSpace: .local) { location in
+                                if viewModel.activePanel != nil {
+                                    viewModel.activePanel = nil
+                                    return
+                                }
+                                if viewModel.zoomMonitor.isSwitcherExpanded || viewModel.zoomMonitor.isWheelActive {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                        viewModel.zoomMonitor.hideWheelAndSwitcher()
+                                    }
+                                    return
+                                }
+                                guard !viewModel.isRecording, viewModel.pullingTo == nil,
+                                      videoRect.contains(location), videoRect.width > 0, videoRect.height > 0 else { return }
                                 viewModel.refocusOnce(CGPoint(
                                     x: (location.x - videoRect.minX) / videoRect.width,
                                     y: (location.y - videoRect.minY) / videoRect.height))
-                            } : nil
-                        )
-                        .allowsHitTesting(true)
-                        .ignoresSafeArea()
-
-                        // Rule of Thirds Grid & Spirit Level
-                        GridLevelOverlay(
-                            showGrid: viewModel.showGrid,
-                            showLevel: viewModel.showLevel,
-                            videoAspect: viewModel.selectedFormat.aspectRatio,
-                            levelMonitor: viewModel.levelMonitor
-                        )
-                        .ignoresSafeArea()
-
-                        .allowsHitTesting(false)
-
-                        if let point = viewModel.refocusPoint {
-                            RoundedRectangle(cornerRadius: 5)
-                                .stroke(Color.yellow, lineWidth: 1.5)
-                                .frame(width: 46, height: 46)
-                                .shadow(radius: 2)
-                                .position(x: videoRect.minX + point.x * videoRect.width,
-                                          y: videoRect.minY + point.y * videoRect.height)
-                                .allowsHitTesting(false)
+                            }
+                            .simultaneousGesture(
+                                MagnificationGesture()
+                                    .onChanged { scale in
+                                        viewModel.handlePinchChanged(scale: scale)
+                                    }
+                                    .onEnded { _ in
+                                        viewModel.handlePinchEnded()
+                                    }
+                            )
                         }
+                        .frame(width: portrait ? size.height : size.width,
+                               height: portrait ? size.width : size.height)
+                        .rotationEffect(.degrees(portrait ? 90 : 0))
+                        .frame(width: size.width, height: size.height)
 
-                        // Red Recording Tally Frame
-                        if viewModel.isRecording {
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .strokeBorder(OwLensTheme.recordingRed, lineWidth: 1.5)
-                                .frame(width: videoRect.width, height: videoRect.height)
-                                .position(x: videoRect.midX, y: videoRect.midY)
-                                .allowsHitTesting(false)
-                                .transition(.opacity)
+                        if portrait && viewModel.showLevel {
+                            GridLevelOverlay(showGrid: false, showLevel: true,
+                                             videoAspect: 1 / viewModel.selectedFormat.aspectRatio,
+                                             levelMonitor: viewModel.levelMonitor)
+                            .allowsHitTesting(false)
                         }
-
+                        ControlsView(viewModel: viewModel, portrait: portrait)
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture(coordinateSpace: .local) { location in
-                        if viewModel.activePanel != nil {
-                            viewModel.activePanel = nil
-                            return
-                        }
-                        if viewModel.zoomMonitor.isSwitcherExpanded || viewModel.zoomMonitor.isWheelActive {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                                viewModel.zoomMonitor.hideWheelAndSwitcher()
-                            }
-                            return
-                        }
-                        guard !viewModel.isRecording, viewModel.pullingTo == nil,
-                              videoRect.contains(location), videoRect.width > 0, videoRect.height > 0 else { return }
-                        viewModel.refocusOnce(CGPoint(
-                            x: (location.x - videoRect.minX) / videoRect.width,
-                            y: (location.y - videoRect.minY) / videoRect.height))
-                    }
-                    .simultaneousGesture(
-                        MagnificationGesture()
-                            .onChanged { scale in
-                                viewModel.handlePinchChanged(scale: scale)
-                            }
-                            .onEnded { _ in
-                                viewModel.handlePinchEnded()
-                            }
-                    )
                 }
                 .ignoresSafeArea()
-
-                // Interactive HUD Controls & Panels (docked to edges on iPad and iPhone)
-                ControlsView(viewModel: viewModel)
-                    .ignoresSafeArea()
 
             } else if viewModel.metalPipeline == nil {
                 metalUnavailableView
@@ -233,6 +340,9 @@ struct RootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             if permissionDenied { requestCameraPermission() }
+        }
+        .onChange(of: viewModel.isRecording || viewModel.isSaving) { _, busy in
+            orientationLock.setRecording(busy)
         }
     }
 

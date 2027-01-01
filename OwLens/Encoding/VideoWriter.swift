@@ -172,6 +172,10 @@ final class VideoWriter: @unchecked Sendable {
         ]
     }
 
+    static func movieTransform(portrait: Bool, height: Int) -> CGAffineTransform {
+        portrait ? CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: CGFloat(height), ty: 0) : .identity
+    }
+
     func start(
         outputURL: URL,
         width: Int,
@@ -268,7 +272,10 @@ final class VideoWriter: @unchecked Sendable {
         let encoder = use422 ? try HEVC422Encoder(width: width, height: height, bitrate: bitrate, input: vInput) : nil
         vInput.expectsMediaDataInRealTime = true
         vInput.mediaTimeScale = CMTimeScale(fps * 1000)
-        vInput.transform = .identity
+        // Keep native Bayer dimensions and chroma sampling. The track matrix
+        // rotates playback clockwise once, fixed for the duration of this take.
+        let transform = Self.movieTransform(portrait: orientation == .portrait, height: height)
+        vInput.transform = transform
 
         // Match the selected encoder directly to the Metal output planes.
         let isProRes = (resolvedCodec == .proRes422 || resolvedCodec == .proRes422HQ)
@@ -328,7 +335,7 @@ final class VideoWriter: @unchecked Sendable {
             let fallbackInput = AVAssetWriterInput(mediaType: .video, outputSettings: fallbackSettings)
             fallbackInput.expectsMediaDataInRealTime = true
             fallbackInput.mediaTimeScale = CMTimeScale(fps * 1000)
-            fallbackInput.transform = .identity
+            fallbackInput.transform = transform
             let fallbackPixelFormat = (curveType == .linear) ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             let fallbackAdaptor = AVAssetWriterInputPixelBufferAdaptor(
                 assetWriterInput: fallbackInput,
