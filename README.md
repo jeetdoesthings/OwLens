@@ -4,6 +4,14 @@
 
 🦉 **OwLens** is a native iOS cinema camera that captures Bayer RAW still frames and processes them on the GPU into grading-friendly 10-bit Log video, with manual camera controls.
 
+## What's new in v2.4.2
+
+- Added preview-only 3D `.cube` LUT monitoring (recordings remain untouched Log) with support for `LOG` or `709` input space, `DOMAIN_MIN`/`DOMAIN_MAX`, and a `0–100%` strength slider.
+- Replaced the left-rail `709` tap with the `PREVIEW LUT` drawer (long-press still quick-toggles on/off), featuring an anchored scrollable `ACTIVE` dropdown and an `OPTIONS` menu with multi-file `.cube` import, recursive folder import, remove selected, and remove all.
+- Added a fast UTF-8 byte parser, compact `.lutbin` binary caching for instant LUT switching (including `65³` LUTs), UTF-8 BOM handling, `NSFileCoordinator` access for iCloud Drive/Files folders, and live `Importing X/Y…` progress.
+
+The release passed 11 regression tests, 3 `CubeLUT` unit tests (including recursive folder import and Metal 3D texture upload), a GPU 3D LUT sampling test, and offline Metal parity checks. Live `65³` folder import was verified on iPhone 12 Pro; sustained 4K 4:2:2 cadence/sync still need on-device verification.
+
 ## What's new in v2.4.1
 
 - Added portrait recording support (`3:4` Open Gate and `9:16` Vertical) using a clockwise MOV display transform that keeps native sensor dimensions and chroma sampling intact, with matching portrait stereo orientation and preview/focus coordinates.

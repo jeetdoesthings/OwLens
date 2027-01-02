@@ -689,6 +689,13 @@ struct DisplayUniforms {
     int peakingSensitivity;
     int falseColor;
     float magnification;
+    int lutSize;
+    float lutIntensity;
+    int lutHasCustom;
+    int lutPadding0;
+    int lutPadding1;
+    float4 lutDomainMin;
+    float4 lutDomainMax;
 };
 
 // Alpha stores the inverse sensor clipping mask. Unlike RGB, it must not be
@@ -713,6 +720,7 @@ static inline float minimumClippingAlpha(texture2d<float, access::sample> tex,
 fragment float4 displayFragment(
     VertexOut in [[stage_in]],
     texture2d<float> tex [[texture(0)]],
+    texture3d<float> lutTex [[texture(1)]],
     constant DisplayUniforms &uniforms [[buffer(0)]]
 ) {
     float2 uv = float2(in.position.x - uniforms.destOffset.x, in.position.y - uniforms.destOffset.y) / float2(uniforms.destSize);
@@ -826,10 +834,24 @@ fragment float4 displayFragment(
         }
     }
 
-    // Exposure aids measure the displayed signal (Log or Rec.709). Sensor
+    // ── Optional User 3D .cube Monitoring LUT ──
+    // Runs on Log input when showDisplayLUT == 0, or on Rec.709 output when
+    // showDisplayLUT > 0. The recorded video stream is never modified.
+    if (uniforms.lutHasCustom > 0 && uniforms.lutSize >= 2 && uniforms.lutIntensity > 0.0f) {
+        float3 dMin = uniforms.lutDomainMin.xyz;
+        float3 dSpan = max(uniforms.lutDomainMax.xyz - dMin, float3(1e-5f));
+        float3 normalized = saturate((finalColor - dMin) / dSpan);
+        float n = float(uniforms.lutSize);
+        float3 lutCoord = (normalized * (n - 1.0f) + 0.5f) / n;
+        constexpr sampler lutSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        float3 lutColor = lutTex.sample(lutSampler, lutCoord).rgb;
+        finalColor = mix(finalColor, saturate(lutColor), saturate(uniforms.lutIntensity));
+    }
+
+    // Exposure aids measure the displayed signal (Log, Rec.709, or LUT). Sensor
     // clipping and encoded/display ceilings above remain independent warnings.
     if (uniforms.falseColor > 0 || (uniforms.showClipping > 0 && uniforms.zebraThreshold < 1.0f)) {
-        float3 lumaWeights = (uniforms.showDisplayLUT > 0 || uniforms.curveType == 0)
+        float3 lumaWeights = (uniforms.showDisplayLUT > 0 || uniforms.lutHasCustom > 0 || uniforms.curveType == 0)
             ? float3(0.2126f, 0.7152f, 0.0722f) : float3(0.2627f, 0.6780f, 0.0593f);
         float luma = dot(saturate(finalColor), lumaWeights);
         if (uniforms.showClipping > 0 && uniforms.zebraThreshold < 1.0f) {

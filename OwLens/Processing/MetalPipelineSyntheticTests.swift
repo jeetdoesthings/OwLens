@@ -1364,6 +1364,15 @@ extension MetalPipeline {
             }
             return result
         }
+        let lutPlaceholderDesc = MTLTextureDescriptor()
+        lutPlaceholderDesc.textureType = .type3D
+        lutPlaceholderDesc.pixelFormat = .rgba16Float
+        lutPlaceholderDesc.width = 1
+        lutPlaceholderDesc.height = 1
+        lutPlaceholderDesc.depth = 1
+        lutPlaceholderDesc.usage = [.shaderRead]
+        guard let lutPlaceholder = device.makeTexture(descriptor: lutPlaceholderDesc) else { return false }
+
         struct TestDisplayUniforms {
             var offset: SIMD2<Int32>
             var size: SIMD2<Int32>
@@ -1378,6 +1387,13 @@ extension MetalPipeline {
             var peakingSensitivity: Int32 = 1
             var falseColor: Int32 = 0
             var magnification: Float = 1
+            var lutSize: Int32 = 0
+            var lutIntensity: Float = 0
+            var lutHasCustom: Int32 = 0
+            var lutPadding0: Int32 = 0
+            var lutPadding1: Int32 = 0
+            var lutDomainMin: SIMD4<Float> = SIMD4(0, 0, 0, 0)
+            var lutDomainMax: SIMD4<Float> = SIMD4(1, 1, 1, 1)
         }
         func render(lut: Bool, flip: Bool, peaking: Bool = false) -> [UInt8]? {
             let pass = MTLRenderPassDescriptor()
@@ -1393,6 +1409,7 @@ extension MetalPipeline {
             }
             enc.setRenderPipelineState(renderPipeline)
             enc.setFragmentTexture(source, index: 0)
+            enc.setFragmentTexture(lutPlaceholder, index: 1)
             enc.setFragmentBytes(&uniforms, length: MemoryLayout<TestDisplayUniforms>.stride, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             enc.endEncoding()

@@ -88,6 +88,16 @@ final class PreviewFeed: @unchecked Sendable {
     }
 }
 
+/// Uploaded 3D `.cube` LUT texture for display-only preview monitoring.
+struct ActivePreviewLUT {
+    let id: UUID
+    let texture: MTLTexture
+    let size: Int
+    let domainMin: SIMD3<Float>
+    let domainMax: SIMD3<Float>
+    let inputIs709: Bool
+}
+
 /// MTKView wrapper — aspect-fits log texture into landscape drawable (no stretch / fake 9:16)
 struct CameraPreviewView: UIViewRepresentable {
     let metalPipeline: MetalPipeline
@@ -95,6 +105,8 @@ struct CameraPreviewView: UIViewRepresentable {
     @Binding var showClipping: Bool
     @Binding var showFocusPeaking: Bool
     var showDisplayLUT: Bool = false
+    var previewLUT: ActivePreviewLUT? = nil
+    var lutIntensity: Float = 1.0
     var overlayOnly: Bool = false
     var falseColor: Bool = false
     var zebraThreshold: Int = 100
@@ -162,7 +174,10 @@ struct CameraPreviewView: UIViewRepresentable {
             zebraThreshold: Float(max(0, min(100, zebraThreshold))) / 100,
             peakingColor: ["Red": 1, "White": 2, "Yellow": 3][peakingColor] ?? 0,
             peakingSensitivity: ["Low": 0, "High": 2][peakingSensitivity] ?? 1,
-            magnification: focusMagnification ? 2 : 1
+            magnification: focusMagnification ? 2 : 1,
+            lutID: previewLUT?.id,
+            lutIntensity: max(0, min(1, lutIntensity)),
+            lutInputIs709: previewLUT?.inputIs709 ?? false
         )
         let active = UIApplication.shared.applicationState == .active
         let needsRedraw = coordinator.settings != settings || coordinator.isAppActive != active
@@ -173,6 +188,7 @@ struct CameraPreviewView: UIViewRepresentable {
             uiView.layer.isOpaque = !overlayOnly
             (uiView.layer as? CAMetalLayer)?.isOpaque = !overlayOnly
         }
+        coordinator.currentLUT = previewLUT
         coordinator.settings = settings
         coordinator.isAppActive = active
         // SwiftUI also updates this representable for unrelated HUD telemetry.
@@ -199,6 +215,9 @@ struct CameraPreviewView: UIViewRepresentable {
         var peakingColor: Int32 = 0
         var peakingSensitivity: Int32 = 1
         var magnification: Float = 1
+        var lutID: UUID? = nil
+        var lutIntensity: Float = 1
+        var lutInputIs709 = false
     }
 
     // Only a new frame, actual monitoring settings, drawable resize or
@@ -224,6 +243,13 @@ struct CameraPreviewView: UIViewRepresentable {
         var peakingSensitivity: Int32 = 1
         var falseColor: Int32 = 0
         var magnification: Float = 1
+        var lutSize: Int32 = 0
+        var lutIntensity: Float = 0
+        var lutHasCustom: Int32 = 0
+        var lutPadding0: Int32 = 0
+        var lutPadding1: Int32 = 0
+        var lutDomainMin: SIMD4<Float> = SIMD4(0, 0, 0, 0)
+        var lutDomainMax: SIMD4<Float> = SIMD4(1, 1, 1, 1)
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
@@ -248,6 +274,8 @@ struct CameraPreviewView: UIViewRepresentable {
         private var frameRevision: UInt64 = 0
         private var lastDraw: DrawSignature?
         var settings = RenderSettings()
+        var currentLUT: ActivePreviewLUT?
+        private let lutPlaceholder: MTLTexture?
         var isAppActive = true
 
         func invalidateDraw() { lastDraw = nil }
@@ -258,6 +286,7 @@ struct CameraPreviewView: UIViewRepresentable {
         init(metalPipeline: MetalPipeline) {
             self.metalPipeline = metalPipeline
             self.renderCommandQueue = metalPipeline.device.makeCommandQueue()
+            self.lutPlaceholder = CubeLUT.makePlaceholderTexture(device: metalPipeline.device)
             
             let library = metalPipeline.device.makeDefaultLibrary()
             if let vertexFunc = library?.makeFunction(name: "fullscreenVertex"),
@@ -370,30 +399,46 @@ struct CameraPreviewView: UIViewRepresentable {
                     return
                 }
                 
+                let activeLUT = settings.showDisplayLUT && settings.lutID != nil ? currentLUT : nil
+                let useCustomLUT = activeLUT != nil
+                let runRec709 = settings.showDisplayLUT && (!useCustomLUT || activeLUT!.inputIs709)
+
                 renderEncoder.setRenderPipelineState(renderPipeline)
                 renderEncoder.setFragmentTexture(texture, index: 0)
-                
+                if let lutTex = activeLUT?.texture ?? lutPlaceholder {
+                    renderEncoder.setFragmentTexture(lutTex, index: 1)
+                }
+
                 var uniforms = DisplayUniforms(
                     destOffset: SIMD2<Int32>(Int32(originX), Int32(originY)),
                     destSize: SIMD2<Int32>(Int32(fitW), Int32(fitH)),
                     showClipping: settings.showClipping ? 1 : 0,
                     showFocusPeaking: settings.showFocusPeaking ? 1 : 0,
                     overlayOnly: settings.overlayOnly && !settings.falseColor && settings.magnification == 1 ? 1 : 0,
-                    showDisplayLUT: settings.showDisplayLUT ? 1 : 0,
+                    showDisplayLUT: runRec709 ? 1 : 0,
                     curveType: Int32(frame.log.curve.rawValue),
                     flip180: interfaceFlipped != frame.flipped180 ? 1 : 0,
                     zebraThreshold: settings.zebraThreshold,
                     peakingColor: settings.peakingColor,
                     peakingSensitivity: settings.peakingSensitivity,
                     falseColor: settings.falseColor ? 1 : 0,
-                    magnification: settings.magnification
+                    magnification: settings.magnification,
+                    lutSize: Int32(activeLUT?.size ?? 0),
+                    lutIntensity: useCustomLUT ? settings.lutIntensity : 0,
+                    lutHasCustom: useCustomLUT ? 1 : 0,
+                    lutPadding0: 0,
+                    lutPadding1: 0,
+                    lutDomainMin: activeLUT.map { SIMD4<Float>($0.domainMin.x, $0.domainMin.y, $0.domainMin.z, 0) } ?? SIMD4(0, 0, 0, 0),
+                    lutDomainMax: activeLUT.map { SIMD4<Float>($0.domainMax.x, $0.domainMax.y, $0.domainMax.z, 1) } ?? SIMD4(1, 1, 1, 1)
                 )
                 renderEncoder.setFragmentBytes(&uniforms, length: MemoryLayout<DisplayUniforms>.stride, index: 0)
                 
                 // Draw full-screen triangle
                 renderEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 renderEncoder.endEncoding()
-                commandBuffer.addCompletedHandler { [log = frame.log] _ in withExtendedLifetime(log) {} }
+                commandBuffer.addCompletedHandler { [log = frame.log, lutTex = activeLUT?.texture] _ in
+                    withExtendedLifetime((log, lutTex)) {}
+                }
                 commandBuffer.present(drawable)
                 commandBuffer.commit()
                 lastDraw = signature

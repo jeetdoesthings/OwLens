@@ -900,6 +900,65 @@ final class OwLensRegressionTests: XCTestCase {
         XCTAssertEqual(CameraViewModel.stereoOrientation(for: .landscapeRight), .landscapeRight)
     }
 
+    func testCubeLUTParsingAndValidation() throws {
+        let valid = """
+        # Test 2x2x2 cube
+        TITLE "Identity 2"
+        DOMAIN_MIN 0.0 0.0 0.0
+        DOMAIN_MAX 1.0 1.0 1.0
+        LUT_3D_SIZE 2
+        0 0 0
+        1 0 0
+        0 1 0
+        1 1 0
+        0 0 1
+        1 0 1
+        0 1 1
+        1 1 1
+        """
+        let cube = try CubeLUT.parse(text: valid)
+        XCTAssertEqual(cube.title, "Identity 2")
+        XCTAssertEqual(cube.size, 2)
+        XCTAssertEqual(cube.packedRGBA16.count, 8 * 4 * MemoryLayout<UInt16>.stride)
+        let firstRed = cube.packedRGBA16.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt16.self) }
+        XCTAssertEqual(Float(Float16(bitPattern: firstRed)), 1.0)
+        let decoded = try XCTUnwrap(CubeLUT.decodeCache(cube.encodedCache()))
+        XCTAssertEqual(decoded.size, cube.size)
+        XCTAssertEqual(decoded.domainMin, cube.domainMin)
+        XCTAssertEqual(decoded.domainMax, cube.domainMax)
+        XCTAssertEqual(decoded.packedRGBA16, cube.packedRGBA16)
+
+        XCTAssertThrowsError(try CubeLUT.parse(text: "LUT_1D_SIZE 4\n0 0 0\n"))
+        XCTAssertThrowsError(try CubeLUT.parse(text: "LUT_3D_SIZE 2\n0 0 0\n"))
+        XCTAssertThrowsError(try CubeLUT.parse(text: "DOMAIN_MIN 1 1 1\nDOMAIN_MAX 0 0 0\nLUT_3D_SIZE 2\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n"))
+        XCTAssertThrowsError(try CubeLUT.parse(text: "LUT_3D_SIZE 66\n"))
+    }
+
+    func testCubeLUTFolderImportFiltersDuplicatesAndInvalidFiles() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("owlens-lut-folder-\(UUID().uuidString)", isDirectory: true)
+        let nestedDir = tempDir.appendingPathComponent("Sub", isDirectory: true)
+        try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let validCube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+        try validCube.write(to: tempDir.appendingPathComponent("B_Look.cube"), atomically: true, encoding: .utf8)
+        try validCube.write(to: nestedDir.appendingPathComponent("A_Film.cube"), atomically: true, encoding: .utf8)
+        try "LUT_1D_SIZE 4\n0 0 0\n".write(to: tempDir.appendingPathComponent("Bad.cube"), atomically: true, encoding: .utf8)
+        try "not a lut".write(to: tempDir.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
+
+        let result = LUTLibrary.importFolder(from: tempDir, existingNames: ["b_look"])
+        defer { result.imported.forEach { LUTLibrary.deleteFile(for: $0) } }
+
+        XCTAssertEqual(result.imported.map(\.name), ["A_Film"])
+        XCTAssertEqual(result.duplicates, 1)
+        XCTAssertEqual(result.skipped, 1)
+        XCTAssertEqual(result.firstCube?.0.name, "A_Film")
+        XCTAssertNotNil(result.errorMessage)
+        // UTF-8 BOM support
+        XCTAssertEqual(try CubeLUT.parse(text: "\u{FEFF}" + validCube).size, 2)
+    }
+
     func testPCMTrimmingPreservesCaptureTimestamps() throws {
         for rate: Int32 in [44_100, 48_000] {
             var asbd = AudioStreamBasicDescription(

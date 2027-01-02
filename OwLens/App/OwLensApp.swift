@@ -153,6 +153,8 @@ struct RootView: View {
                                     showClipping: $viewModel.showClipping,
                                     showFocusPeaking: $viewModel.showFocusPeaking,
                                     showDisplayLUT: viewModel.showDisplayLUT,
+                                    previewLUT: viewModel.activePreviewLUT,
+                                    lutIntensity: viewModel.lutIntensity,
                                     overlayOnly: false,
                                     onFocusHold: viewModel.canPullFocus ? { location in
                                         guard videoRect.contains(location), videoRect.width > 0, videoRect.height > 0 else { return }

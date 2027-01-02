@@ -9,6 +9,7 @@ struct ControlsView: View {
     @EnvironmentObject private var orientationLock: OrientationLock
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var encodingDropdown: EncodingField?
+    @State private var lutDropdown: LUTDropdownField?
 
     // Every floating window uses the same motion, without animating HUD layout.
     private func windowMotion(isPresented: Bool) -> Animation? {
@@ -85,21 +86,25 @@ struct ControlsView: View {
             .overlayPreferenceValue(EncodingFieldAnchorKey.self) { anchors in
                 encodingDropdownLayer(anchors: anchors)
             }
+            .overlayPreferenceValue(LUTFieldAnchorKey.self) { anchors in
+                lutDropdownLayer(anchors: anchors)
+            }
         }
         .opacity(viewModel.isHUDHidden ? 0 : 1)
         .allowsHitTesting(!viewModel.isHUDHidden)
         .accessibilityHidden(viewModel.isHUDHidden)
         .onChange(of: viewModel.activePanel) { _, panel in
             if panel != .bitrate { encodingDropdown = nil }
+            if panel != .lut { lutDropdown = nil }
         }
         .onChange(of: viewModel.isHUDHidden) { _, hidden in
-            if hidden { encodingDropdown = nil }
+            if hidden { encodingDropdown = nil; lutDropdown = nil }
         }
         .onChange(of: isTopLocked) { _, locked in
-            if locked { encodingDropdown = nil }
+            if locked { encodingDropdown = nil; lutDropdown = nil }
         }
         .onChange(of: viewModel.isSwitchingLens || viewModel.isSwitchingMic) { _, switching in
-            if switching { encodingDropdown = nil }
+            if switching { encodingDropdown = nil; lutDropdown = nil }
         }
         .simultaneousGesture(
             MagnificationGesture()
@@ -561,12 +566,7 @@ struct ControlsView: View {
 
         let layout = portrait ? AnyLayout(HStackLayout(spacing: 4)) : AnyLayout(VStackLayout(spacing: 4))
         return layout {
-            monitoringToolButton("Rec. 709 preview",
-                text: "709",
-                isActive: viewModel.showDisplayLUT
-            ) {
-                viewModel.toggleDisplayLUT()
-            }
+            lutToolButton
 
             monitoringToolButton("Framing grid",
                 systemName: "grid",
@@ -607,6 +607,36 @@ struct ControlsView: View {
         .padding(4)
         .owGlassGroup()
         .padding(.leading, portrait ? 0 : safeLeading)
+    }
+
+    private var lutToolButton: some View {
+        let isActive = viewModel.showDisplayLUT
+        let labelText = viewModel.isCustomLUTActive ? "LUT" : "709"
+        return Button {
+            Haptics.selection()
+            viewModel.togglePanel(.lut)
+        } label: {
+            Text(labelText)
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .foregroundColor(isActive ? OwLensTheme.selectedInk : OwLensTheme.textSecondary)
+                .frame(width: 38, height: 38)
+                .glassSelection(selected: isActive, radius: OwLensTheme.radiusCard)
+                .frame(width: 44, height: 42)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                Haptics.selection()
+                viewModel.toggleDisplayLUT()
+            }
+        )
+        .accessibilityLabel("Preview LUT")
+        .accessibilityValue(viewModel.isCustomLUTActive ? (viewModel.selectedLUT?.name ?? "Custom LUT") : (isActive ? "Rec. 709" : "Log"))
+        .accessibilityHint("Tap to choose a preview LUT or long press to toggle on and off")
+        .accessibilityAction(named: isActive ? "Disable preview LUT" : "Enable preview LUT") {
+            viewModel.toggleDisplayLUT()
+        }
     }
 
     private func monitoringToolButton(
@@ -789,7 +819,7 @@ struct ControlsView: View {
 
                 ZStack(alignment: .bottom) {
                     if let panel = viewModel.activePanel, !viewModel.isSaving,
-                       !viewModel.isRecording || (panel == .focus && viewModel.canPullFocus) {
+                       !viewModel.isRecording || (panel == .focus && viewModel.canPullFocus) || (panel == .lut && !viewModel.controlsLocked) {
                         floatingAdjustmentPanel(panel)
                             .id(panel)
                             .transition(windowTransition)
@@ -853,12 +883,15 @@ struct ControlsView: View {
 
             case .denoise:
                 denoiseDrawerContent
+
+            case .lut:
+                lutDrawerContent
             }
         }
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 10)
-        .frame(maxWidth: panel == .focus ? 360 : (panel == .mic || panel == .bitrate ? 360 : 560))
+        .frame(maxWidth: panel == .focus ? 360 : (panel == .mic || panel == .bitrate || panel == .lut ? 400 : 560))
         .glassPanel(cornerRadius: OwLensTheme.radiusLg, border: OwLensTheme.glassBorderActive, background: Color.black.opacity(0.32))
         .shadow(color: Color.black.opacity(0.35), radius: 14, x: 0, y: 5)
     }
@@ -1230,6 +1263,240 @@ struct ControlsView: View {
         .accessibilityLabel(title + ", " + aspectLabel(openGate: format.openAspect))
         .accessibilityValue(dimensions(format))
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var lutDrawerContent: some View {
+        let locked = viewModel.isRecording || viewModel.isSaving
+        let selectedCustom = viewModel.selectedLUT
+        let currentTitle: String = {
+            if !viewModel.showDisplayLUT { return "Log (Flat)" }
+            if let custom = selectedCustom { return custom.name }
+            return "Rec. 709"
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            drawerHeader(title: "PREVIEW LUT")
+
+            HStack(spacing: 8) {
+                LUTMenuControl(
+                    title: "ACTIVE",
+                    value: currentTitle,
+                    field: .picker,
+                    expanded: lutDropdown == .picker,
+                    enabled: true
+                ) { toggleLUTDropdown(.picker) }
+
+                LUTMenuControl(
+                    title: "OPTIONS",
+                    value: locked ? "Locked" : (viewModel.lutImportStatus ?? "Manage"),
+                    field: .options,
+                    expanded: lutDropdown == .options,
+                    enabled: !locked && viewModel.lutImportStatus == nil
+                ) { toggleLUTDropdown(.options) }
+                .frame(width: 124)
+            }
+
+            if let custom = selectedCustom, viewModel.showDisplayLUT {
+                HStack(spacing: 8) {
+                    Text("INPUT")
+                        .font(.appMono(.semiBold, size: 9))
+                        .foregroundColor(OwLensTheme.textMuted)
+                        .tracking(1.2)
+                    ForEach(LUTInputSpace.allCases) { space in
+                        let active = custom.inputSpace == space
+                        Button {
+                            Haptics.selection()
+                            viewModel.setLUTInputSpace(space, for: custom)
+                        } label: {
+                            Text(space.displayName)
+                                .font(.appMono(.bold, size: 10))
+                                .foregroundColor(active ? OwLensTheme.selectedInk : OwLensTheme.textSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .glassSelection(selected: active, radius: 6)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer(minLength: 4)
+                    Text(String(format: "%.0f%%", viewModel.lutIntensity * 100))
+                        .font(.appMono(.bold, size: 10))
+                        .foregroundColor(OwLensTheme.textPrimary)
+                        .frame(width: 34, alignment: .trailing)
+                }
+                Slider(value: $viewModel.lutIntensity, in: 0...1)
+                    .tint(.white)
+                    .accessibilityLabel("LUT strength")
+            }
+        }
+    }
+
+    private func toggleLUTDropdown(_ field: LUTDropdownField) {
+        Haptics.selection()
+        lutDropdown = lutDropdown == field ? nil : field
+    }
+
+    private func lutDropdownLayer(anchors: [LUTDropdownField: Anchor<CGRect>]) -> some View {
+        let locked = viewModel.isRecording || viewModel.isSaving
+        return GeometryReader { geo in
+            ZStack {
+                Color.clear.allowsHitTesting(false)
+                if let field = lutDropdown,
+                   viewModel.activePanel == .lut,
+                   field != .options || !locked,
+                   let anchor = anchors[field] {
+                    let rect = geo[anchor]
+                    let optionCount: Int = {
+                        if field == .picker {
+                            return 2 + viewModel.importedLUTs.count
+                        } else {
+                            var c = 2 // Import File, Import Folder
+                            if viewModel.selectedLUT != nil && !locked { c += 1 }
+                            if !viewModel.importedLUTs.isEmpty && !locked { c += 1 }
+                            return c
+                        }
+                    }()
+                    let rowHeight: CGFloat = 44
+                    let maxHeight: CGFloat = min(264, max(132, rect.minY - ScreenGeometry.topPadding(in: geo) - 12))
+                    let rawHeight = CGFloat(optionCount) * rowHeight + 8
+                    let height = min(rawHeight, maxHeight)
+                    let width = field == .picker ? max(220, rect.width) : max(188, rect.width)
+                    let minY = ScreenGeometry.topPadding(in: geo) + height / 2
+                    let maxY = max(minY, geo.size.height - ScreenGeometry.bottomPadding(in: geo) - height / 2)
+                    let y = min(maxY, max(minY, rect.minY - height / 2 - 6))
+                    let minX = ScreenGeometry.leadingPadding(in: geo) + width / 2
+                    let maxX = max(minX, geo.size.width - ScreenGeometry.trailingPadding(in: geo) - width / 2)
+                    let x = min(maxX, max(minX, field == .picker ? rect.minX + width / 2 : rect.maxX - width / 2))
+
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { lutDropdown = nil }
+                        .accessibilityHidden(true)
+
+                    lutDropdownContent(field, scrollable: rawHeight > maxHeight, locked: locked)
+                        .frame(width: width, height: height)
+                        .offset(x: x - geo.size.width / 2,
+                                y: y - geo.size.height / 2)
+                        .id(field)
+                        .transition(windowTransition)
+                        .zIndex(1)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .animation(windowMotion(isPresented: lutDropdown != nil), value: lutDropdown)
+            .allowsHitTesting(lutDropdown != nil && viewModel.activePanel == .lut)
+        }
+    }
+
+    @ViewBuilder
+    private func lutDropdownContent(_ field: LUTDropdownField, scrollable: Bool, locked: Bool) -> some View {
+        let rows = Group {
+            if field == .picker {
+                lutPickerRow(title: "Log (Flat)", subtitle: "Off", selected: !viewModel.showDisplayLUT) {
+                    lutDropdown = nil
+                    viewModel.selectLogPreview()
+                }
+                lutPickerRow(title: "Rec. 709", subtitle: "CST", selected: viewModel.showDisplayLUT && viewModel.selectedLUT == nil) {
+                    lutDropdown = nil
+                    viewModel.selectRec709Preview()
+                }
+                ForEach(viewModel.importedLUTs) { item in
+                    let isSelected = viewModel.showDisplayLUT && viewModel.selectedLUT?.id == item.id
+                    lutPickerRow(title: item.name, subtitle: "\(item.size)³ · \(item.inputSpace.displayName)", selected: isSelected) {
+                        lutDropdown = nil
+                        viewModel.selectLUT(item)
+                    }
+                }
+            } else {
+                lutActionRow(title: "Import .cube Files", icon: "doc.badge.plus", destructive: false) {
+                    lutDropdown = nil
+                    viewModel.presentLUTPicker()
+                }
+                lutActionRow(title: "Import LUT Folder", icon: "folder.badge.plus", destructive: false) {
+                    lutDropdown = nil
+                    viewModel.presentLUTFolderPicker()
+                }
+                if let current = viewModel.selectedLUT, !locked {
+                    lutActionRow(title: "Remove \"\(current.name)\"", icon: "trash", destructive: true) {
+                        lutDropdown = nil
+                        viewModel.deleteLUT(current)
+                    }
+                }
+                if !viewModel.importedLUTs.isEmpty && !locked {
+                    lutActionRow(title: "Remove All LUTs", icon: "trash.slash", destructive: true) {
+                        lutDropdown = nil
+                        viewModel.clearAllLUTs()
+                    }
+                }
+            }
+        }
+
+        Group {
+            if scrollable {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: 0) { rows }
+                }
+            } else {
+                VStack(spacing: 0) { rows }
+            }
+        }
+        .padding(4)
+        .glassPanel(cornerRadius: OwLensTheme.radiusXl, border: OwLensTheme.glassBorderActive,
+                    background: OwLensTheme.glassBaseHeavy)
+        .contentShape(RoundedRectangle(cornerRadius: OwLensTheme.radiusXl))
+        .shadow(color: .black.opacity(0.35), radius: 12, y: 5)
+        .accessibilityAction(.escape) { lutDropdown = nil }
+    }
+
+    private func lutPickerRow(title: String, subtitle: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.selection()
+            action()
+        } label: {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.appFont(.medium, size: 13))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 4)
+                Text(subtitle)
+                    .font(.appMono(.medium, size: 9))
+                    .foregroundColor(OwLensTheme.textSecondary)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .opacity(selected ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .foregroundColor(OwLensTheme.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(EncodingOptionButtonStyle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func lutActionRow(title: String, icon: String, destructive: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.selection()
+            action()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 16)
+                Text(title)
+                    .font(.appFont(.medium, size: 13))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+            }
+            .foregroundColor(destructive ? OwLensTheme.recordingRed : OwLensTheme.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(EncodingOptionButtonStyle())
     }
 
     private var availableBitrates: [BitratePreset] {
@@ -2056,6 +2323,63 @@ private struct EncodingMenuControl: View {
         .anchorPreference(key: EncodingFieldAnchorKey.self, value: .bounds) { anchor in
             guard let field else { return [:] }
             return [field: anchor]
+        }
+    }
+}
+
+private enum LUTDropdownField: Hashable { case picker, options }
+
+private struct LUTFieldAnchorKey: PreferenceKey {
+    static let defaultValue: [LUTDropdownField: Anchor<CGRect>] = [:]
+    static func reduce(value: inout Value, nextValue: () -> Value) {
+        value.merge(nextValue(), uniquingKeysWith: { $1 })
+    }
+}
+
+private struct LUTMenuControl: View {
+    let title: String
+    let value: String
+    let field: LUTDropdownField
+    let expanded: Bool
+    let enabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.appMono(.medium, size: 9))
+                        .foregroundColor(OwLensTheme.textSecondary)
+                    Text(value)
+                        .font(.appFont(.semiBold, size: 13))
+                        .foregroundColor(OwLensTheme.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: enabled ? (expanded ? "chevron.up" : "chevron.down") : "lock")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(OwLensTheme.textSecondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 44)
+            .frame(maxWidth: .infinity)
+            .glassPanel(cornerRadius: OwLensTheme.radiusCard,
+                        border: expanded ? Color.white.opacity(0.45) : OwLensTheme.glassBorder,
+                        background: expanded ? OwLensTheme.glassBaseLight : OwLensTheme.glassBase,
+                        interactive: enabled)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.6)
+        .accessibilityLabel(title)
+        .accessibilityValue(value + (expanded ? ", expanded" : ""))
+        .accessibilityHint("Opens available options")
+        .anchorPreference(key: LUTFieldAnchorKey.self, value: .bounds) { anchor in
+            [field: anchor]
         }
     }
 }

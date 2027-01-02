@@ -454,6 +454,28 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     var scopeData: ScopeData { scopeMonitor.scopeData }
     /// Optional viewfinder display transform; defaults to false so log preview remains untouched.
     @Published var showDisplayLUT: Bool = false
+    @Published var importedLUTs: [ImportedLUT] = []
+    @Published var selectedLUTID: UUID? = nil
+    @Published var lutIntensity: Float = 1.0 {
+        didSet {
+            let clamped = lutIntensity.isFinite ? min(1, max(0, lutIntensity)) : 1.0
+            if clamped != lutIntensity { lutIntensity = clamped; return }
+            UserDefaults.standard.set(clamped, forKey: LUTLibrary.intensityKey)
+        }
+    }
+    @Published var activePreviewLUT: ActivePreviewLUT? = nil
+    @Published var lutImportStatus: String? = nil
+    private var activeDocumentPickerMode: DocumentPickerMode = .saveFolder
+    private enum DocumentPickerMode { case saveFolder, lut, lutFolder }
+
+    var selectedLUT: ImportedLUT? {
+        guard let id = selectedLUTID else { return nil }
+        return importedLUTs.first { $0.id == id }
+    }
+
+    var isCustomLUTActive: Bool {
+        showDisplayLUT && activePreviewLUT != nil
+    }
     @Published var showLevel = false {
         didSet {
             updateLevelMonitoring()
@@ -840,7 +862,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     }
 
     enum ControlPanel: String, Identifiable {
-        case exposure, iso, shutter, wb, focus, format, bitrate, denoise, mic, lens, save, logCurve
+        case exposure, iso, shutter, wb, focus, format, bitrate, denoise, mic, lens, save, logCurve, lut
         var id: String { rawValue }
     }
 
@@ -863,6 +885,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
         captureController.setAudioZoomEnabled(false)
         startBatteryMonitoring()
         loadFilesFolderBookmark()
+        loadLUTLibrary()
         preferences.save() // Drop retired Build 45 preferences without touching recordings or preset data.
         UserDefaults.standard.set(true, forKey: "OwLens.HapticsEnabled")
         if preferences.rememberSettings, let savedDenoise = UserDefaults.standard.object(forKey: "OwLens.DenoiseStrength") as? Float, savedDenoise.isFinite {
@@ -1413,7 +1436,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     }
 
     func togglePanel(_ panel: ControlPanel) {
-        if (controlsLocked || isRecording || isSaving) && !(panel == .focus && canPullFocus) {
+        if (controlsLocked || isRecording || isSaving) && !(panel == .focus && canPullFocus) && !(panel == .lut && !isSaving && !controlsLocked) {
             activePanel = nil
             return
         }
@@ -1759,7 +1782,167 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
 
     func toggleDisplayLUT() {
         showDisplayLUT.toggle()
-        showToast(showDisplayLUT ? "Rec.709 Preview: ON" : "Log (Flat) Preview: ON")
+        if showDisplayLUT {
+            if let lut = selectedLUT, activePreviewLUT != nil {
+                showToast("LUT: \(lut.name)")
+            } else {
+                showToast("Rec.709 Preview: ON")
+            }
+        } else {
+            showToast("Log (Flat) Preview: ON")
+        }
+    }
+
+    func selectLogPreview() {
+        showDisplayLUT = false
+        showToast("Log (Flat) Preview: ON")
+    }
+
+    func selectRec709Preview() {
+        selectedLUTID = nil
+        activePreviewLUT = nil
+        showDisplayLUT = true
+        UserDefaults.standard.removeObject(forKey: LUTLibrary.selectedIDKey)
+        showToast("Rec.709 Preview: ON")
+    }
+
+    func selectLUT(_ item: ImportedLUT) {
+        guard let device = metalPipeline?.device else { return }
+        do {
+            let cube = try LUTLibrary.loadCube(for: item)
+            guard let texture = cube.makeTexture(device: device) else {
+                errorMessage = "Could not upload LUT texture"
+                return
+            }
+            selectedLUTID = item.id
+            activePreviewLUT = ActivePreviewLUT(
+                id: item.id,
+                texture: texture,
+                size: cube.size,
+                domainMin: cube.domainMin,
+                domainMax: cube.domainMax,
+                inputIs709: item.inputSpace == .rec709
+            )
+            showDisplayLUT = true
+            UserDefaults.standard.set(item.id.uuidString, forKey: LUTLibrary.selectedIDKey)
+            showToast("LUT: \(item.name)")
+        } catch {
+            errorMessage = "LUT failed: \(error.localizedDescription)"
+        }
+    }
+
+    func setLUTInputSpace(_ space: LUTInputSpace, for item: ImportedLUT) {
+        guard let index = importedLUTs.firstIndex(where: { $0.id == item.id }) else { return }
+        guard importedLUTs[index].inputSpace != space else { return }
+        importedLUTs[index].inputSpace = space
+        LUTLibrary.saveCatalog(importedLUTs)
+        if let active = activePreviewLUT, active.id == item.id {
+            activePreviewLUT = ActivePreviewLUT(
+                id: active.id,
+                texture: active.texture,
+                size: active.size,
+                domainMin: active.domainMin,
+                domainMax: active.domainMax,
+                inputIs709: space == .rec709
+            )
+        }
+    }
+
+    func deleteLUT(_ item: ImportedLUT) {
+        guard !isRecording, !isSaving else { return }
+        LUTLibrary.deleteFile(for: item)
+        importedLUTs.removeAll { $0.id == item.id }
+        LUTLibrary.saveCatalog(importedLUTs)
+        if selectedLUTID == item.id {
+            selectedLUTID = nil
+            activePreviewLUT = nil
+            UserDefaults.standard.removeObject(forKey: LUTLibrary.selectedIDKey)
+            showToast("LUT removed · Rec.709")
+        } else {
+            showToast("LUT removed")
+        }
+    }
+
+    func clearAllLUTs() {
+        guard !isRecording, !isSaving, !importedLUTs.isEmpty else { return }
+        let items = importedLUTs
+        for item in items { LUTLibrary.deleteFile(for: item) }
+        importedLUTs = []
+        LUTLibrary.saveCatalog([])
+        let wasCustom = selectedLUTID != nil
+        selectedLUTID = nil
+        activePreviewLUT = nil
+        UserDefaults.standard.removeObject(forKey: LUTLibrary.selectedIDKey)
+        showToast(wasCustom ? "Cleared LUTs · Rec.709" : "Cleared \(items.count) LUTs")
+    }
+
+    private func loadLUTLibrary() {
+        let savedIntensity = UserDefaults.standard.object(forKey: LUTLibrary.intensityKey) as? Float
+        if let savedIntensity, savedIntensity.isFinite {
+            lutIntensity = min(1, max(0, savedIntensity))
+        }
+        let catalog = LUTLibrary.loadCatalog()
+        importedLUTs = catalog
+        guard let rawID = UserDefaults.standard.string(forKey: LUTLibrary.selectedIDKey),
+              let id = UUID(uuidString: rawID),
+              let item = catalog.first(where: { $0.id == id }),
+              let device = metalPipeline?.device else {
+            selectedLUTID = nil
+            activePreviewLUT = nil
+            return
+        }
+        if let cube = try? LUTLibrary.loadCube(for: item),
+           let texture = cube.makeTexture(device: device) {
+            selectedLUTID = item.id
+            activePreviewLUT = ActivePreviewLUT(
+                id: item.id,
+                texture: texture,
+                size: cube.size,
+                domainMin: cube.domainMin,
+                domainMax: cube.domainMax,
+                inputIs709: item.inputSpace == .rec709
+            )
+        } else {
+            selectedLUTID = nil
+            activePreviewLUT = nil
+            UserDefaults.standard.removeObject(forKey: LUTLibrary.selectedIDKey)
+        }
+    }
+
+    func presentLUTPicker() {
+        guard !isRecording, !isSaving else { return }
+        activeDocumentPickerMode = .lut
+        let cubeType = UTType(filenameExtension: "cube") ?? .data
+        presentDocumentPicker(contentTypes: [cubeType, .data], asCopy: true, allowsMultipleSelection: true)
+    }
+
+    func presentLUTFolderPicker() {
+        guard !isRecording, !isSaving else { return }
+        activeDocumentPickerMode = .lutFolder
+        presentDocumentPicker(contentTypes: [.folder], asCopy: false, allowsMultipleSelection: false)
+    }
+
+    private func presentDocumentPicker(contentTypes: [UTType], asCopy: Bool, allowsMultipleSelection: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first,
+                  let rootVC = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController ?? scene.windows.first?.rootViewController else {
+                self.errorMessage = "Files picker unavailable"
+                return
+            }
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: asCopy)
+            picker.delegate = self
+            picker.allowsMultipleSelection = allowsMultipleSelection
+            var presenter = rootVC
+            while let presented = presenter.presentedViewController { presenter = presented }
+            if let pop = picker.popoverPresentationController {
+                pop.sourceView = presenter.view
+                pop.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 0, height: 0)
+                pop.permittedArrowDirections = []
+            }
+            presenter.present(picker, animated: true)
+        }
     }
 
     private func handleAudioRouteChange() {
@@ -3145,6 +3328,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     }
 
     private func presentFilesFolderPicker() {
+        activeDocumentPickerMode = .saveFolder
         // Build and present the picker asynchronously — the UIDocumentPickerViewController
         // creation involves security-scoped resource coordination that can stall the
         // main thread if done synchronously during an active capture loop.
@@ -3176,11 +3360,152 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        guard let folderURL = urls.first else {
-            selectedSaveDestination = .photos
+        let mode = activeDocumentPickerMode
+        activeDocumentPickerMode = .saveFolder
+        guard let pickedURL = urls.first else {
+            if mode == .saveFolder {
+                selectedSaveDestination = .photos
+            }
             refreshStatusLine()
             return
         }
+        if mode == .lutFolder {
+            // Claim security-scoped access synchronously before leaving the delegate callback.
+            let shouldStop = pickedURL.startAccessingSecurityScopedResource()
+            let existing = Set(importedLUTs.map { $0.name.lowercased() })
+            let hadSelection = selectedLUTID != nil
+            let device = metalPipeline?.device
+            lutImportStatus = "Importing LUTs…"
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                defer {
+                    if shouldStop { pickedURL.stopAccessingSecurityScopedResource() }
+                }
+                var uploadedFirst = hadSelection
+                let result = LUTLibrary.importFolder(from: pickedURL, existingNames: existing) { [weak self] current, total, item, cube in
+                    let firstTex: MTLTexture? = {
+                        guard !uploadedFirst else { return nil }
+                        uploadedFirst = true
+                        return device.flatMap { cube.makeTexture(device: $0) }
+                    }()
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if !self.importedLUTs.contains(where: { $0.id == item.id }) {
+                            self.importedLUTs.append(item)
+                            LUTLibrary.saveCatalog(self.importedLUTs)
+                        }
+                        self.lutImportStatus = "Importing \(current)/\(total)…"
+                        if let tex = firstTex, self.selectedLUTID == nil {
+                            self.selectedLUTID = item.id
+                            self.activePreviewLUT = ActivePreviewLUT(
+                                id: item.id,
+                                texture: tex,
+                                size: cube.size,
+                                domainMin: cube.domainMin,
+                                domainMax: cube.domainMax,
+                                inputIs709: item.inputSpace == .rec709
+                            )
+                            self.showDisplayLUT = true
+                            UserDefaults.standard.set(item.id.uuidString, forKey: LUTLibrary.selectedIDKey)
+                        }
+                    }
+                }
+                let firstTexture = result.firstCube.flatMap { pair in
+                    device.flatMap { pair.1.makeTexture(device: $0) }
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.lutImportStatus = nil
+                    if result.imported.isEmpty {
+                        if result.duplicates > 0 {
+                            self.showToast("No new LUTs (\(result.duplicates) already added)")
+                        } else if let err = result.errorMessage {
+                            self.errorMessage = result.skipped > 0 ? "LUT import failed (\(result.skipped) skipped): \(err)" : "LUT folder failed: \(err)"
+                        } else if result.skipped > 0 {
+                            self.errorMessage = "No valid 3D .cube files (\(result.skipped) skipped)"
+                        } else {
+                            self.showToast("No .cube files found")
+                        }
+                        return
+                    }
+                    // Ensure all imported items are persisted in sorted order.
+                    let existingIDs = Set(self.importedLUTs.map(\.id))
+                    let missing = result.imported.filter { !existingIDs.contains($0.id) }
+                    if !missing.isEmpty {
+                        self.importedLUTs.append(contentsOf: missing)
+                        LUTLibrary.saveCatalog(self.importedLUTs)
+                    }
+                    if self.selectedLUTID == nil, let first = result.firstCube?.0, let tex = firstTexture {
+                        self.selectedLUTID = first.id
+                        self.activePreviewLUT = ActivePreviewLUT(
+                            id: first.id,
+                            texture: tex,
+                            size: result.firstCube!.1.size,
+                            domainMin: result.firstCube!.1.domainMin,
+                            domainMax: result.firstCube!.1.domainMax,
+                            inputIs709: first.inputSpace == .rec709
+                        )
+                        self.showDisplayLUT = true
+                        UserDefaults.standard.set(first.id.uuidString, forKey: LUTLibrary.selectedIDKey)
+                    }
+                    var msg = "Imported \(result.imported.count) LUT\(result.imported.count == 1 ? "" : "s")"
+                    if result.skipped > 0 { msg += " (\(result.skipped) skipped)" }
+                    self.showToast(msg)
+                }
+            }
+            return
+        }
+        if mode == .lut {
+            var importedCount = 0
+            var skippedCount = 0
+            var firstError: String?
+            var lastLoaded: (ImportedLUT, CubeLUT, MTLTexture)?
+            for url in urls {
+                let shouldStop = url.startAccessingSecurityScopedResource()
+                defer {
+                    if shouldStop { url.stopAccessingSecurityScopedResource() }
+                }
+                do {
+                    let (item, cube) = try LUTLibrary.importFile(from: url)
+                    guard let device = metalPipeline?.device, let texture = cube.makeTexture(device: device) else {
+                        LUTLibrary.deleteFile(for: item)
+                        throw NSError(domain: "OwLensLUT", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not upload LUT texture"])
+                    }
+                    importedLUTs.append(item)
+                    importedCount += 1
+                    lastLoaded = (item, cube, texture)
+                } catch {
+                    skippedCount += 1
+                    if firstError == nil { firstError = error.localizedDescription }
+                }
+            }
+            if importedCount > 0 {
+                LUTLibrary.saveCatalog(importedLUTs)
+                if let (item, cube, texture) = lastLoaded {
+                    selectedLUTID = item.id
+                    activePreviewLUT = ActivePreviewLUT(
+                        id: item.id,
+                        texture: texture,
+                        size: cube.size,
+                        domainMin: cube.domainMin,
+                        domainMax: cube.domainMax,
+                        inputIs709: item.inputSpace == .rec709
+                    )
+                    showDisplayLUT = true
+                    UserDefaults.standard.set(item.id.uuidString, forKey: LUTLibrary.selectedIDKey)
+                }
+                if importedCount == 1, let name = lastLoaded?.0.name {
+                    showToast("Imported \(name)")
+                } else {
+                    var msg = "Imported \(importedCount) LUTs"
+                    if skippedCount > 0 { msg += " (\(skippedCount) skipped)" }
+                    showToast(msg)
+                }
+            } else {
+                errorMessage = "LUT import failed: \(firstError ?? "Unknown error")"
+            }
+            return
+        }
+        let folderURL = pickedURL
         do {
             let shouldStop = folderURL.startAccessingSecurityScopedResource()
             defer {
@@ -3204,6 +3529,7 @@ final class CameraViewModel: NSObject, ObservableObject, UIDocumentPickerDelegat
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        activeDocumentPickerMode = .saveFolder
         refreshStatusLine()
     }
 
